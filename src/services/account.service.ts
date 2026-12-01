@@ -63,12 +63,20 @@ class AccountService {
       OTP_CONFIG.RESEND_COOLDOWN_SECONDS,
     );
 
-    if (!result.ok && result.code === "OTP_COOLDOWN_ACTIVE") {
+    if (
+      !result.ok &&
+      (result.code === "OTP_COOLDOWN_ACTIVE" ||
+        result.code === "OTP_HOURLY_LIMIT_EXCEEDED" ||
+        result.code === "OTP_DAILY_LIMIT_EXCEEDED")
+    ) {
       throw createError(
+        result.message ||
         "Please wait before requesting another account deletion code",
         429,
         result.code,
-        { remainingSeconds: result.remainingSeconds },
+        result.remainingSeconds === undefined
+          ? undefined
+          : { remainingSeconds: result.remainingSeconds },
       );
     }
     if (!result.ok) {

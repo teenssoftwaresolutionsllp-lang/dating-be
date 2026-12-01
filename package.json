@@ -4,7 +4,7 @@
   "description": "",
   "main": "dist/server.js",
   "scripts": {
-    "build": "tsc",
+    "build": "tsup src/server.ts --format esm --out-dir dist",
     "start": "node dist/server.js",
     "dev": "tsx watch src/server.ts",
     "typecheck": "tsc --noEmit",
@@ -33,6 +33,9 @@
   },
   "homepage": "https://github.com/teenssoftwaresolutionsllp-lang/dating-be#readme",
   "dependencies": {
+    "swagger-ui-express": "^5.0.1",
+    "swagger-jsdoc": "^6.2.8",
+    "@aws-sdk/client-rekognition": "^3.1173.0",
     "@types/bcryptjs": "^2.4.6",
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
@@ -58,15 +61,15 @@
     "multer": "^2.3.0",
     "pg": "^8.23.0",
     "socket.io": "^4.8.4",
-    "tesseract.js": "^7.0.0",
+    "tsup": "^8.5.1",
     "typescript": "^5.8.2",
     "uuid": "^14.0.2",
     "zod": "^4.5.4"
   },
   "devDependencies": {
+    "@types/swagger-ui-express": "^4.1.8",
     "drizzle-kit": "^0.31.10",
     "nodemon": "^3.1.14",
-    "tsup": "^8.5.1",
     "tsx": "^4.23.13"
   }
 }

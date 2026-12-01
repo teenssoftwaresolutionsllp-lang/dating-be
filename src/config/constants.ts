@@ -58,4 +58,17 @@ export const OTP_CONFIG = {
     Number(process.env.OTP_RESEND_COOLDOWN_SECONDS) || 30,
   /** Maximum wrong attempts before OTP is invalidated */
   MAX_ATTEMPTS: 3,
+  /** Maximum OTP send/resend requests per phone number within 1 hour */
+  HOURLY_LIMIT_PER_PHONE: Number(process.env.OTP_HOURLY_LIMIT_PER_PHONE) || 5,
+  /** Maximum OTP send/resend requests per phone number within 24 hours */
+  DAILY_LIMIT_PER_PHONE: Number(process.env.OTP_DAILY_LIMIT_PER_PHONE) || 10,
+  /** IP-based sliding window (seconds) for OTP send/resend requests */
+  IP_SEND_WINDOW_SECONDS: Number(process.env.OTP_IP_SEND_WINDOW_SECONDS) || 900,
+  /** Maximum OTP send/resend requests per IP per window */
+  IP_SEND_MAX_REQUESTS: Number(process.env.OTP_IP_SEND_MAX_REQUESTS) || 10,
+  /** IP-based sliding window (seconds) for OTP verify requests */
+  IP_VERIFY_WINDOW_SECONDS:
+    Number(process.env.OTP_IP_VERIFY_WINDOW_SECONDS) || 900,
+  /** Maximum OTP verify requests per IP per window */
+  IP_VERIFY_MAX_REQUESTS: Number(process.env.OTP_IP_VERIFY_MAX_REQUESTS) || 15,
 };

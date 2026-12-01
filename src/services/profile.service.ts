@@ -15,21 +15,25 @@ import {
   validateSelfiePhoto,
   validateProfilePhoto,
 } from "../utils/image-validator";
+import { RekognitionService } from "./rekognition.service";
 
 export const ONBOARDING_STEPS = [
-  "BASIC_DETAILS",
-  "BIRTHDAY",
-  "LOCATION",
-  "RELATIONSHIP",
-  "LANGUAGES",
-  "EDUCATION",
-  "KYC",
-  "PHOTOS",
-  "INTERESTS",
-  "RELIGION",
-  "LOOKING_FOR",
-  "PREFERENCES",
-  "COMPLETED",
+  "set-profile",
+  "birthday",
+  "location",
+  "relationship",
+  "languages",
+  "qualification",
+  "verification",
+  "photos",
+  "interests",
+  "food-preference",
+  "lifestyle",
+  "nature",
+  "religion",
+  "looking-for",
+  "ideal-match",
+  "completed",
 ] as const;
 
 const createNotFoundError = (message: string): AppError => {
@@ -63,7 +67,11 @@ class ProfileService {
     // Case 1: Remote HTTP/HTTPS URL
     if (ref.startsWith("http://") || ref.startsWith("https://")) {
       try {
-        const response = await fetch(ref);
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 6000);
+        const response = await fetch(ref, { signal: controller.signal });
+        clearTimeout(timeoutId);
+
         if (response.ok) {
           const arrayBuffer = await response.arrayBuffer();
           const buffer = Buffer.from(arrayBuffer);
@@ -116,28 +124,116 @@ class ProfileService {
     return undefined;
   }
 
-  async addPhotos(userId: string, files: Express.Multer.File[]) {
+  private async validatePhotoCandidate(
+    file: Express.Multer.File,
+    isPrimary: boolean,
+    selfieBuffer?: Buffer,
+  ): Promise<void> {
+    const aiCheck = await RekognitionService.detectAiOrSyntheticImage(
+      file.buffer,
+    );
+    if (aiCheck.isAiGenerated) {
+      const error = new Error(
+        aiCheck.reason ||
+        "AI-generated or synthetic images are not supported. Please upload a real, genuine photo of yourself.",
+      ) as AppError;
+      error.statusCode = 400;
+      error.code = "AI_GENERATED_IMAGE_NOT_SUPPORTED";
+      throw error;
+    }
+
+    const validation = validateProfilePhoto(
+      file.buffer,
+      file.originalname,
+      isPrimary,
+    );
+    if (!validation.isValid) {
+      const error = new Error(
+        validation.error || "Invalid profile photo",
+      ) as AppError;
+      error.statusCode = 400;
+      error.code = validation.code || "INVALID_PROFILE_PHOTO";
+      throw error;
+    }
+
+    if (isPrimary && selfieBuffer) {
+      const match = await RekognitionService.compareFaces(
+        selfieBuffer,
+        file.buffer,
+        undefined,
+        "main_profile",
+      );
+      if (!match.isMatch) {
+        const error = new Error(
+          match.error ||
+          "Main profile photo does not match your verified selfie. Please upload a clear photo of yourself.",
+        ) as AppError;
+        error.statusCode = 400;
+        error.code = "MAIN_PROFILE_MISMATCH";
+        throw error;
+      }
+    }
+  }
+
+  private async cleanupCloudinaryAssetQuietly(
+    storageKey: string | null | undefined,
+  ): Promise<void> {
+    if (!storageKey) return;
+    try {
+      await deleteCloudinaryAsset(storageKey);
+    } catch (cleanupError) {
+      console.warn(
+        "[ProfileService] Failed to delete replaced photo asset:",
+        cleanupError,
+      );
+    }
+  }
+
+  async addPhotos(
+    userId: string,
+    files: Express.Multer.File[],
+    isExplicitPrimary?: boolean,
+    replaceAll?: boolean,
+  ) {
     // 1. Retrieve user's verified KYC selfie if available for face matching
     const selfieBuffer = await this.getKycSelfieBuffer(userId);
     const existingPhotos = await ProfileRepository.findPhotosByUserId(userId);
+    const existingPrimaryPhotos = existingPhotos.filter((p) => p.isPrimary);
+    const existingGalleryPhotos = existingPhotos.filter((p) => !p.isPrimary);
 
-    // 2. Strict pre-upload validation: selfie matching strictly for primary photo (Slot 0)
-    for (const [index, file] of files.entries()) {
-      const isPrimary = existingPhotos.length === 0 && index === 0;
-      const validation = validateProfilePhoto(
-        file.buffer,
-        file.originalname,
-        selfieBuffer,
-        isPrimary,
-      );
-      if (!validation.isValid) {
+    // Primary photo determination:
+    // - User explicitly specifies isPrimary = true (e.g. from the "Me" page avatar change or onboarding)
+    // - Or user currently has no primary photo -> index 0 becomes primary
+    const isUpdatingPrimary = Boolean(
+      isExplicitPrimary || existingPrimaryPhotos.length === 0,
+    );
+
+    const incomingGalleryCount = isUpdatingPrimary
+      ? Math.max(0, files.length - 1)
+      : files.length;
+
+    if (replaceAll) {
+      if (incomingGalleryCount > 3) {
         const error = new Error(
-          validation.error || "Invalid profile photo",
+          "You can upload 1 main profile photo and up to 3 gallery photos.",
         ) as AppError;
         error.statusCode = 400;
-        error.code = validation.code || "INVALID_PROFILE_PHOTO";
+        error.code = "GALLERY_LIMIT_EXCEEDED";
         throw error;
       }
+    } else if (existingGalleryPhotos.length + incomingGalleryCount > 3) {
+      const error = new Error(
+        "Maximum 3 gallery photos are allowed in addition to your main profile photo. Update or delete an existing photo first.",
+      ) as AppError;
+      error.statusCode = 400;
+      error.code = "GALLERY_LIMIT_EXCEEDED";
+      throw error;
+    }
+
+    // 2. Strict pre-upload validation: AI-generation check & selfie matching for primary photo
+    for (const [index, file] of files.entries()) {
+      const isPrimary = isUpdatingPrimary && index === 0;
+      await this.validatePhotoCandidate(file, isPrimary, selfieBuffer);
     }
 
     const uploadedAssets: Array<{
@@ -160,15 +256,34 @@ class ProfileService {
         });
       }
 
+      if (replaceAll && existingPhotos.length > 0) {
+        for (const oldPhoto of existingPhotos) {
+          await ProfileRepository.deleteProfilePhoto(userId, oldPhoto.id);
+          await this.cleanupCloudinaryAssetQuietly(oldPhoto.storageKey);
+        }
+      } else if (isUpdatingPrimary && existingPrimaryPhotos.length > 0) {
+        // Delete previous main profile photo(s) so replaced avatars never stack in Matches
+        for (const oldPrimary of existingPrimaryPhotos) {
+          await ProfileRepository.deleteProfilePhoto(userId, oldPrimary.id);
+          await this.cleanupCloudinaryAssetQuietly(oldPrimary.storageKey);
+        }
+      }
+
+      const galleryOffset = replaceAll ? 0 : existingGalleryPhotos.length;
+      let galleryIndex = 0;
       const photos = [];
       for (const [index, asset] of uploadedAssets.entries()) {
+        const isPhotoPrimary = isUpdatingPrimary && index === 0;
+        const displayOrder = isPhotoPrimary
+          ? 0
+          : galleryOffset + ++galleryIndex;
         photos.push(
           await ProfileRepository.createProfilePhoto({
             userId,
             storageKey: asset.publicId,
             url: asset.url,
-            displayOrder: existingPhotos.length + index,
-            isPrimary: existingPhotos.length === 0 && index === 0,
+            displayOrder,
+            isPrimary: isPhotoPrimary,
             verificationStatus: "pending",
             mimeType: asset.file.mimetype,
             fileSizeBytes: asset.file.size,
@@ -176,16 +291,76 @@ class ProfileService {
         );
       }
 
-      return photos;
+      await ProfileRepository.normalizeGalleryDisplayOrder(userId);
+      return ProfileRepository.findPhotosByUserId(userId);
     } catch (error) {
       for (const asset of uploadedAssets) {
-        try {
-          await deleteCloudinaryAsset(asset.publicId);
-        } catch (cleanupError) {
-          console.error("Failed to clean up Cloudinary photo:", cleanupError);
-        }
+        await this.cleanupCloudinaryAssetQuietly(asset.publicId);
       }
 
+      throw error;
+    }
+  }
+
+  async replacePhoto(
+    userId: string,
+    photoId: string,
+    file: Express.Multer.File,
+  ) {
+    const existingPhoto = await ProfileRepository.findProfilePhotoById(
+      userId,
+      photoId,
+    );
+
+    if (!existingPhoto) {
+      const error = new Error("Photo not found") as AppError;
+      error.statusCode = 404;
+      error.code = "PHOTO_NOT_FOUND";
+      throw error;
+    }
+
+    const selfieBuffer = existingPhoto.isPrimary
+      ? await this.getKycSelfieBuffer(userId)
+      : undefined;
+
+    await this.validatePhotoCandidate(
+      file,
+      existingPhoto.isPrimary,
+      selfieBuffer,
+    );
+
+    const uploadedAsset = await uploadProfilePhoto(
+      file.buffer,
+      userId,
+      file.originalname,
+    );
+
+    try {
+      const updated = await ProfileRepository.updateProfilePhoto(
+        userId,
+        photoId,
+        {
+          storageKey: uploadedAsset.public_id,
+          url: uploadedAsset.secure_url,
+          verificationStatus: "pending",
+          moderationStatus: "pending",
+          moderationReason: null,
+          mimeType: file.mimetype,
+          fileSizeBytes: file.size,
+        },
+      );
+
+      if (!updated) {
+        throw createNotFoundError("Photo not found");
+      }
+
+      if (existingPhoto.storageKey !== uploadedAsset.public_id) {
+        await this.cleanupCloudinaryAssetQuietly(existingPhoto.storageKey);
+      }
+
+      return updated;
+    } catch (error) {
+      await this.cleanupCloudinaryAssetQuietly(uploadedAsset.public_id);
       throw error;
     }
   }
@@ -204,6 +379,15 @@ class ProfileService {
       throw error;
     }
 
+    if (photo.isPrimary) {
+      const error = new Error(
+        "Your main profile photo cannot be deleted. Replace it directly instead.",
+      ) as AppError;
+      error.statusCode = 400;
+      error.code = "CANNOT_DELETE_PRIMARY_PHOTO";
+      throw error;
+    }
+
     try {
       await deleteCloudinaryAsset(photo.storageKey);
     } catch (error) {
@@ -218,6 +402,7 @@ class ProfileService {
     }
 
     await ProfileRepository.deleteProfilePhoto(userId, photoId);
+    await ProfileRepository.normalizeGalleryDisplayOrder(userId);
   }
 
   async getOnboardingStatus(userId: string): Promise<{
@@ -256,23 +441,36 @@ class ProfileService {
     return ProfileRepository.findCompleteByUserId(userId);
   }
 
-  async updateProfile(userId: string, values: ProfileUpdate): Promise<Profile> {
+  async updateProfile(
+    userId: string,
+    values: ProfileUpdate & {
+      city?: string;
+      state?: string;
+      country?: string;
+    },
+  ): Promise<Profile> {
     const status = await ProfileRepository.findOnboardingStatus(userId);
 
     if (!status) {
       throw createNotFoundError("User not found");
     }
 
+    const { city, state, country, ...profileValues } = values;
     const existingProfile = await ProfileRepository.findByUserId(userId);
 
     const mergedProfile = {
       ...existingProfile,
-      ...values,
+      ...profileValues,
     };
 
     const nextStep = this.getNextStep(mergedProfile, status.onboardingStep);
 
-    return ProfileRepository.saveProfileAndStep(userId, values, nextStep);
+    return ProfileRepository.saveProfileAndStep(
+      userId,
+      profileValues,
+      nextStep,
+      city ? { city, state, country } : undefined,
+    );
   }
 
   async getLanguages(): Promise<Language[]> {
@@ -394,7 +592,12 @@ class ProfileService {
     documentNumber: string | undefined,
     documentImage?: { buffer: Buffer; originalName: string },
     selfieImage?: { buffer: Buffer; originalName: string },
-  ): Promise<{ status: string }> {
+  ): Promise<{
+    status: string;
+    verifiedBy?: string;
+    matchScore?: string;
+    message?: string;
+  }> {
     const user = await ProfileRepository.findOnboardingStatus(userId);
     if (!user) {
       throw createNotFoundError("User not found");
@@ -422,6 +625,33 @@ class ProfileService {
       throw error;
     }
 
+    // 1. Check if Government ID is AI-generated
+    const docAi = await RekognitionService.detectAiOrSyntheticImage(
+      documentImage.buffer,
+    );
+    if (docAi.isAiGenerated) {
+      const error = new Error(
+        "AI-generated or synthetic images are not supported. Please upload a real, genuine photo of your Government ID.",
+      ) as AppError;
+      error.statusCode = 400;
+      error.code = "AI_GENERATED_IMAGE_NOT_SUPPORTED";
+      throw error;
+    }
+
+    // 2. Verify Document Type via Cloud OCR (Ensures document is one of 4 allowed IDs and matches selection)
+    const docCheck = await RekognitionService.verifyDocumentType(
+      documentImage.buffer,
+      documentType,
+    );
+    if (!docCheck.isValidDocument) {
+      const error = new Error(docCheck.error) as AppError;
+      error.statusCode = 400;
+      error.code = "DOCUMENT_TYPE_MISMATCH";
+      throw error;
+    }
+
+    let kycFaceMatch: any;
+
     // Validate Selfie photo if provided
     if (selfieImage) {
       const selfieValidation = validateSelfiePhoto(
@@ -435,6 +665,76 @@ class ProfileService {
         error.statusCode = 400;
         error.code = selfieValidation.code || "INVALID_SELFIE";
         throw error;
+      }
+
+      // Check if selfie is an AI-generated or synthetic image
+      const selfieAi = await RekognitionService.detectAiOrSyntheticImage(
+        selfieImage.buffer,
+      );
+      if (selfieAi.isAiGenerated) {
+        const error = new Error(
+          "AI-generated or synthetic images are not supported. Please take a live camera selfie.",
+        ) as AppError;
+        error.statusCode = 400;
+        error.code = "AI_GENERATED_IMAGE_NOT_SUPPORTED";
+        throw error;
+      }
+
+      // Check for screen replay, glare, or spoofing indicators
+      const spoofCheck = await RekognitionService.detectScreenOrSpoof(
+        selfieImage.buffer,
+      );
+      if (spoofCheck.isSpoof) {
+        const error = new Error(
+          spoofCheck.reason ||
+          "Screen or spoofed selfie detected. Please take a live selfie of your real face.",
+        ) as AppError;
+        error.statusCode = 400;
+        error.code = spoofCheck.code || "SCREEN_SPOOF_DETECTED";
+        throw error;
+      }
+
+      // 2. Biometric Triangle Check: Match Government ID Photo against Live Selfie via AWS Rekognition
+      kycFaceMatch = await RekognitionService.compareFaces(
+        documentImage.buffer,
+        selfieImage.buffer,
+        undefined,
+        "kyc",
+      );
+      if (!kycFaceMatch.isMatch) {
+        const error = new Error(
+          kycFaceMatch.error ||
+          "Biometric mismatch: The face on your live selfie does not match the photo on your Government ID.",
+        ) as AppError;
+        error.statusCode = 400;
+        error.code = "KYC_FACE_MISMATCH";
+        throw error;
+      }
+
+      // 3. Gender Verification: Verify user profile gender matches selfie and Gov ID
+      try {
+        const userProfile = await ProfileRepository.findByUserId(userId);
+        if (userProfile && userProfile.gender) {
+          const genderCheck = await RekognitionService.verifyGender(
+            selfieImage.buffer,
+            documentImage.buffer,
+            userProfile.gender,
+          );
+          if (!genderCheck.isMatch) {
+            const error = new Error(
+              genderCheck.error ||
+              `Gender Mismatch: You selected ${userProfile.gender} in your profile, but uploaded a mismatched Government ID or selfie.`,
+            ) as AppError;
+            error.statusCode = 400;
+            error.code = "GENDER_MISMATCH";
+            throw error;
+          }
+        }
+      } catch (genderErr: any) {
+        if (genderErr?.code === "GENDER_MISMATCH") {
+          throw genderErr;
+        }
+        console.warn("⚠️ Gender verification check skipped due to non-blocking error:", genderErr);
       }
     }
 
@@ -474,7 +774,14 @@ class ProfileService {
         selfiePublicId,
       );
 
-      return { status: kyc.status };
+      return {
+        status: kyc.status,
+        verifiedBy: "AWS Rekognition (AI Cloud)",
+        matchScore: kycFaceMatch ? `${kycFaceMatch.similarity}%` : "100%",
+        message: kycFaceMatch
+          ? `Verified by AWS Rekognition (${kycFaceMatch.similarity}% match)`
+          : "KYC verified successfully",
+      };
     } catch (error) {
       try {
         await deleteCloudinaryAsset(uploadedAsset.public_id);
@@ -516,9 +823,34 @@ class ProfileService {
       throw error;
     }
 
+    // 1. Check if Government ID is AI-generated
+    const docAi = await RekognitionService.detectAiOrSyntheticImage(
+      file.buffer,
+    );
+    if (docAi.isAiGenerated) {
+      const error = new Error(
+        "AI-generated or synthetic images are not supported. Please upload a real, genuine photo of your Government ID.",
+      ) as AppError;
+      error.statusCode = 400;
+      error.code = "AI_GENERATED_IMAGE_NOT_SUPPORTED";
+      throw error;
+    }
+
+    // 2. Verify Document Type via Cloud OCR (Ensures document is one of 4 allowed IDs and matches selection)
+    const docCheck = await RekognitionService.verifyDocumentType(
+      file.buffer,
+      documentType,
+    );
+    if (!docCheck.isValidDocument) {
+      const error = new Error(docCheck.error) as AppError;
+      error.statusCode = 400;
+      error.code = "DOCUMENT_TYPE_MISMATCH";
+      throw error;
+    }
+
     return {
       valid: true,
-      message: "Government ID document photo verified successfully.",
+      message: `${documentType} verified successfully.`,
       metadata: validation.metadata,
     };
   }
@@ -547,6 +879,32 @@ class ProfileService {
       throw error;
     }
 
+    const aiCheck = await RekognitionService.detectAiOrSyntheticImage(
+      file.buffer,
+    );
+    if (aiCheck.isAiGenerated) {
+      const error = new Error(
+        aiCheck.reason ||
+        "AI-generated or synthetic images are not supported. Please take a live camera selfie.",
+      ) as AppError;
+      error.statusCode = 400;
+      error.code = "AI_GENERATED_IMAGE_NOT_SUPPORTED";
+      throw error;
+    }
+
+    const spoofCheck = await RekognitionService.detectScreenOrSpoof(
+      file.buffer,
+    );
+    if (spoofCheck.isSpoof) {
+      const error = new Error(
+        spoofCheck.reason ||
+        "Screen or spoofed selfie detected. Please take a live selfie of your real face.",
+      ) as AppError;
+      error.statusCode = 400;
+      error.code = spoofCheck.code || "SCREEN_SPOOF_DETECTED";
+      throw error;
+    }
+
     return {
       valid: true,
       message: "Selfie verified successfully.",
@@ -566,18 +924,56 @@ class ProfileService {
       throw error;
     }
 
+    // Check if photo is AI generated / synthetic
+    const aiCheck = await RekognitionService.detectAiOrSyntheticImage(file.buffer);
+    if (aiCheck.isAiGenerated) {
+      const error = new Error(
+        aiCheck.reason ||
+        "AI-generated or synthetic images are not supported. Please upload a real, genuine photo of yourself.",
+      ) as AppError;
+      error.statusCode = 400;
+      error.code = "AI_GENERATED_IMAGE_NOT_SUPPORTED";
+      throw error;
+    }
+
     let selfieBuffer: Buffer | undefined;
+    let biometricVerified = false;
+
     if (isPrimary) {
-      selfieBuffer = await this.getKycSelfieBuffer(userId);
+      try {
+        selfieBuffer = await this.getKycSelfieBuffer(userId);
+      } catch (selfieErr) {
+        console.warn("[validateSinglePhoto] Failed to load KYC selfie:", selfieErr);
+      }
+
       console.log(
         `[validateSinglePhoto] User ${userId}, isPrimary=${isPrimary}, selfieBuffer available: ${Boolean(selfieBuffer)}`,
       );
+
+      // Biometric Triangle Check: Match Main Profile Photo against Verified Selfie via AWS Rekognition
+      if (selfieBuffer) {
+        const profileFaceMatch = await RekognitionService.compareFaces(
+          selfieBuffer,
+          file.buffer,
+          undefined,
+          "main_profile",
+        );
+        if (!profileFaceMatch.isMatch) {
+          const error = new Error(
+            profileFaceMatch.error ||
+            "Main profile photo does not match your verified selfie. Please upload a clear photo of yourself.",
+          ) as AppError;
+          error.statusCode = 400;
+          error.code = "MAIN_PROFILE_MISMATCH";
+          throw error;
+        }
+        biometricVerified = true;
+      }
     }
 
     const validation = validateProfilePhoto(
       file.buffer,
       file.originalName,
-      selfieBuffer,
       isPrimary,
     );
 
@@ -631,45 +1027,44 @@ class ProfileService {
     const data = await ProfileRepository.getCompletionData(userId);
     const missingSteps: string[] = [];
 
-    if (
-      !data.profile?.name ||
-      !data.profile.dateOfBirth ||
-      !data.profile.gender ||
-      !data.profile.heightCm
-    ) {
-      missingSteps.push("BASIC_DETAILS");
+    if (!data.profile?.name || !data.profile.gender) {
+      missingSteps.push("set-profile");
+    }
+
+    if (!data.profile?.dateOfBirth || !data.profile.heightCm) {
+      missingSteps.push("birthday");
     }
 
     if (!data.profile?.locationId) {
-      missingSteps.push("LOCATION");
+      missingSteps.push("location");
     }
 
     if (!data.profile?.relationshipStatus) {
-      missingSteps.push("RELATIONSHIP");
+      missingSteps.push("relationship");
     }
 
     if (data.languageCount === 0) {
-      missingSteps.push("LANGUAGES");
+      missingSteps.push("languages");
     }
 
     if (!data.educationExists) {
-      missingSteps.push("EDUCATION");
+      missingSteps.push("qualification");
     }
 
     if (data.kycStatus !== "verified") {
-      missingSteps.push("KYC");
+      missingSteps.push("verification");
     }
 
     if (data.photoCount === 0) {
-      missingSteps.push("PHOTOS");
+      missingSteps.push("photos");
     }
 
     if (data.interestCount === 0) {
-      missingSteps.push("INTERESTS");
+      missingSteps.push("interests");
     }
 
     if (!data.preferencesExists) {
-      missingSteps.push("PREFERENCES");
+      missingSteps.push("looking-for");
     }
 
     if (missingSteps.length > 0) {
@@ -681,11 +1076,11 @@ class ProfileService {
   }
 
   private getNextStep(profile: Partial<Profile>, currentStep: string): string {
-    let nextStep = "BASIC_DETAILS";
+    let nextStep = "set-profile";
     const hasLocation = Boolean(profile.locationId);
 
     if (profile.name && profile.gender) {
-      nextStep = "BIRTHDAY";
+      nextStep = "birthday";
     }
 
     if (
@@ -694,7 +1089,7 @@ class ProfileService {
       profile.dateOfBirth &&
       profile.heightCm
     ) {
-      nextStep = "LOCATION";
+      nextStep = "location";
     }
 
     if (
@@ -704,7 +1099,7 @@ class ProfileService {
       profile.heightCm &&
       hasLocation
     ) {
-      nextStep = "RELATIONSHIP";
+      nextStep = "relationship";
     }
 
     if (
@@ -715,7 +1110,7 @@ class ProfileService {
       hasLocation &&
       profile.relationshipStatus
     ) {
-      nextStep = "LANGUAGES";
+      nextStep = "languages";
     }
 
     const currentIndex = ONBOARDING_STEPS.indexOf(

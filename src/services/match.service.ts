@@ -18,11 +18,13 @@ import {
   conversationMembers,
   blocks,
   reports,
+  profileViews,
 } from "../db/schema";
 import {
   eq,
   and,
   or,
+  asc,
   desc,
   notInArray,
   sql,
@@ -41,16 +43,43 @@ import {
 } from "../utils/trustScore";
 import { sendPushNotification } from "./notification.service";
 import { SocketService } from "./socket.service";
+import {
+  calculateDistanceKm,
+  getOppositeGender,
+  matchesCandidatePreferences,
+  normalizePreferredGenders,
+  normalizeReligionPreferences,
+} from "./match-preferences.rules";
 
-function getOppositeGender(gender: string | null | undefined): string | null {
-  switch (gender?.trim().toLowerCase()) {
-    case "male":
-      return "female";
-    case "female":
-      return "male";
-    default:
-      return null;
+function formatViewerTimeAgo(date: Date | string): string {
+  const viewed = new Date(date);
+  if (Number.isNaN(viewed.getTime())) return "Recently";
+
+  const diffMs = Date.now() - viewed.getTime();
+  const diffMins = Math.floor(diffMs / 60000);
+
+  if (diffMins < 1) return "Just now";
+  if (diffMins < 60) return `${diffMins}m ago`;
+
+  const diffHours = Math.floor(diffMins / 60);
+  if (diffHours < 24) return `${diffHours}h ago`;
+
+  const now = new Date();
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (viewed.toDateString() === yesterday.toDateString()) {
+    return `Yesterday, ${viewed.toLocaleTimeString("en-US", {
+      hour: "2-digit",
+      minute: "2-digit",
+    })}`;
   }
+
+  return viewed.toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 }
 
 export interface DiscoveryCard {
@@ -147,31 +176,46 @@ export class MatchService {
     page: number;
     limit: number;
   }> {
-    const [viewerProfile] = await db
-      .select({ gender: profiles.gender })
-      .from(profiles)
-      .where(eq(profiles.userId, userId))
-      .limit(1);
-    const requiredGender = getOppositeGender(viewerProfile?.gender);
+    const safePage = Math.max(1, page);
+    const safeLimit = Math.max(1, limit);
 
-    // 1. Get prior swipe actions so liked profiles can be marked on their cards.
-    const userSwipes = await db
-      .select({
-        targetUserId: swipes.targetUserId,
-        action: swipes.action,
-      })
-      .from(swipes)
-      .where(eq(swipes.userId, userId));
-    const swipedUserIds = userSwipes.map((s) => s.targetUserId);
+    const [[viewer], [preferences], userSwipes, userBlocks] = await Promise.all([
+      db
+        .select({
+          gender: profiles.gender,
+          latitude: locations.latitude,
+          longitude: locations.longitude,
+        })
+        .from(profiles)
+        .leftJoin(locations, eq(profiles.locationId, locations.id))
+        .where(eq(profiles.userId, userId))
+        .limit(1),
+      db
+        .select()
+        .from(datingPreferences)
+        .where(eq(datingPreferences.userId, userId))
+        .limit(1),
+      db
+        .select({
+          targetUserId: swipes.targetUserId,
+          action: swipes.action,
+        })
+        .from(swipes)
+        .where(eq(swipes.userId, userId)),
+      db
+        .select({
+          blockedUserId: blocks.blockedUserId,
+          userId: blocks.userId,
+        })
+        .from(blocks)
+        .where(or(eq(blocks.userId, userId), eq(blocks.blockedUserId, userId))),
+    ]);
 
-    // 2. Get list of blocked user IDs (either direction)
-    const userBlocks = await db
-      .select({
-        blockedUserId: blocks.blockedUserId,
-        userId: blocks.userId,
-      })
-      .from(blocks)
-      .where(or(eq(blocks.userId, userId), eq(blocks.blockedUserId, userId)));
+    const preferredGenders = normalizePreferredGenders(
+      preferences?.preferredGenders,
+    );
+    const requiredGender =
+      preferredGenders.size === 0 ? getOppositeGender(viewer?.gender) : null;
     const blockedUserIds = userBlocks.map((b) =>
       b.userId === userId ? b.blockedUserId : b.userId,
     );
@@ -181,56 +225,78 @@ export class MatchService {
       new Set([userId, ...blockedUserIds]),
     );
 
-    // 3. Query candidate active users helper
-    const fetchCandidates = async (excludeList: string[]) => {
-      return db
-        .select({
-          id: users.id,
-          lastActiveAt: users.lastActiveAt,
-        })
-        .from(users)
-        .innerJoin(profiles, eq(profiles.userId, users.id))
-        .where(
-          and(
-            eq(users.status, "active"),
-            requiredGender
-              ? sql`lower(trim(${profiles.gender})) = ${requiredGender}`
-              : undefined,
-            excludeList.length > 0
-              ? notInArray(users.id, excludeList)
-              : undefined,
-            exists(
-              db
-                .select({ id: profilePhotos.id })
-                .from(profilePhotos)
-                .innerJoin(profiles, eq(profilePhotos.userId, profiles.userId))
-                .where(
-                  and(
-                    eq(profiles.userId, users.id),
-                    ne(profilePhotos.moderationStatus, "rejected"),
-                    ne(profilePhotos.verificationStatus, "rejected"),
-                    isNull(profilePhotos.deletedAt),
-                  ),
+    // 3. Query active candidates and filter by saved match preferences (age, distance, religion, gender, verification)
+    const rawCandidates = await db
+      .select({
+        id: users.id,
+        lastActiveAt: users.lastActiveAt,
+        dateOfBirth: profiles.dateOfBirth,
+        gender: profiles.gender,
+        religion: profiles.religion,
+        latitude: locations.latitude,
+        longitude: locations.longitude,
+        isVerified: sql<boolean>`coalesce(${kycVerifications.status} = 'verified', false)`,
+      })
+      .from(users)
+      .innerJoin(profiles, eq(profiles.userId, users.id))
+      .leftJoin(locations, eq(profiles.locationId, locations.id))
+      .leftJoin(kycVerifications, eq(kycVerifications.userId, users.id))
+      .where(
+        and(
+          eq(users.status, "active"),
+          requiredGender
+            ? sql`lower(trim(${profiles.gender})) = ${requiredGender}`
+            : undefined,
+          excludedIds.length > 0
+            ? notInArray(users.id, excludedIds)
+            : undefined,
+          exists(
+            db
+              .select({ id: profilePhotos.id })
+              .from(profilePhotos)
+              .innerJoin(profiles, eq(profilePhotos.userId, profiles.userId))
+              .where(
+                and(
+                  eq(profiles.userId, users.id),
+                  ne(profilePhotos.moderationStatus, "rejected"),
+                  ne(profilePhotos.verificationStatus, "rejected"),
+                  isNull(profilePhotos.deletedAt),
                 ),
-            ),
+              ),
           ),
-        )
-        .orderBy(desc(users.lastActiveAt))
-        .limit(limit)
-        .offset((page - 1) * limit);
-    };
+        ),
+      )
+      .orderBy(desc(users.lastActiveAt))
+      .limit(500);
 
-    let candidateUsers = await fetchCandidates(excludedIds);
+    const eligibleCandidates = rawCandidates
+      .map((candidate) => ({
+        ...candidate,
+        distanceKm: calculateDistanceKm(
+          viewer?.latitude,
+          viewer?.longitude,
+          candidate.latitude,
+          candidate.longitude,
+        ),
+      }))
+      .filter((candidate) =>
+        matchesCandidatePreferences(candidate, {
+          viewerGender: viewer?.gender,
+          viewerLatitude: viewer?.latitude,
+          viewerLongitude: viewer?.longitude,
+          preferences,
+          enforceDistance: true,
+        }),
+      );
 
-    // Fallback: If all available profiles were already swiped on, recycle profiles
-    // (exclude only self and blocked users) so users never see an empty dead screen
-    if (candidateUsers.length === 0 && swipedUserIds.length > 0) {
-      const relaxedExclude = Array.from(new Set([userId, ...blockedUserIds]));
-      candidateUsers = await fetchCandidates(relaxedExclude);
-    }
+    const total = eligibleCandidates.length;
+    const candidateUsers = eligibleCandidates.slice(
+      (safePage - 1) * safeLimit,
+      safePage * safeLimit,
+    );
 
     if (candidateUsers.length === 0) {
-      return { items: [], total: 0, page, limit };
+      return { items: [], total, page: safePage, limit: safeLimit };
     }
 
     const candidateIds = candidateUsers.map((u) => u.id);
@@ -296,7 +362,11 @@ export class MatchService {
           isNull(profilePhotos.deletedAt),
         ),
       )
-      .orderBy(desc(profilePhotos.isPrimary), profilePhotos.displayOrder);
+      .orderBy(
+        desc(profilePhotos.isPrimary),
+        asc(profilePhotos.displayOrder),
+        desc(profilePhotos.createdAt),
+      );
 
     // 6. Fetch Education
     const candidateEdu = await db
@@ -414,10 +484,14 @@ export class MatchService {
         vibes: prof?.vibes || [],
         nature: prof?.vibes || [],
         lookingFor: [],
+        distanceKm:
+          u.distanceKm !== null
+            ? Math.round(u.distanceKm * 10) / 10
+            : undefined,
         bio: prof?.bio || null,
         relationshipStatus: prof?.relationshipStatus || null,
         trustScore,
-        photos: userPhotos.map((p) => ({
+        photos: userPhotos.slice(0, 4).map((p) => ({
           id: p.id,
           url: p.url,
           isPrimary: p.isPrimary,
@@ -437,7 +511,7 @@ export class MatchService {
       };
     });
 
-    return { items, total: items.length, page, limit };
+    return { items, total, page: safePage, limit: safeLimit };
   }
 
   /**
@@ -474,27 +548,25 @@ export class MatchService {
       throw error;
     }
 
-    // 1. Record / Upsert Swipe
-    const [existingSwipe] = await db
-      .select()
-      .from(swipes)
-      .where(
-        and(eq(swipes.userId, userId), eq(swipes.targetUserId, targetUserId)),
-      );
-
-    if (existingSwipe) {
-      await db
-        .update(swipes)
-        .set({ action: direction, updatedAt: new Date() })
-        .where(eq(swipes.id, existingSwipe.id));
-    } else {
-      await db.insert(swipes).values({
+    // 1. Record / Upsert Swipe (conflict-safe against concurrent double-taps)
+    await db
+      .insert(swipes)
+      .values({
         userId,
         targetUserId,
         action: direction,
         source: "discovery",
+      })
+      .onConflictDoUpdate({
+        target: [swipes.userId, swipes.targetUserId],
+        set: {
+          action: direction,
+          updatedAt: new Date(),
+          ...(direction === "like" || direction === "superlike"
+            ? { seenAt: null }
+            : {}),
+        },
       });
-    }
 
     // Record Immutable Event
     await db.insert(swipeEvents).values({
@@ -528,32 +600,43 @@ export class MatchService {
         const user1Id = userId < targetUserId ? userId : targetUserId;
         const user2Id = userId < targetUserId ? targetUserId : userId;
 
-        // Check if match already exists
-        const [existingMatch] = await db
+        // Check if match already exists (conflict-safe against simultaneous mutual swipes)
+        let [existingMatch] = await db
           .select()
           .from(matches)
           .where(
             and(eq(matches.user1Id, user1Id), eq(matches.user2Id, user2Id)),
           );
 
-        if (existingMatch) {
-          matchId = existingMatch.id;
-          if (existingMatch.status !== "active") {
-            await db
-              .update(matches)
-              .set({ status: "active", matchedAt: new Date() })
-              .where(eq(matches.id, existingMatch.id));
-          }
-        } else {
-          const [newMatch] = await db
+        if (!existingMatch) {
+          const [insertedMatch] = await db
             .insert(matches)
             .values({
               user1Id,
               user2Id,
               status: "active",
             })
-            .returning({ id: matches.id });
-          matchId = newMatch.id;
+            .onConflictDoNothing()
+            .returning();
+
+          if (insertedMatch) {
+            existingMatch = insertedMatch;
+          } else {
+            [existingMatch] = await db
+              .select()
+              .from(matches)
+              .where(
+                and(eq(matches.user1Id, user1Id), eq(matches.user2Id, user2Id)),
+              );
+          }
+        }
+
+        matchId = existingMatch.id;
+        if (existingMatch.status !== "active") {
+          await db
+            .update(matches)
+            .set({ status: "active", matchedAt: new Date() })
+            .where(eq(matches.id, existingMatch.id));
         }
 
         // Fetch target user's profile and Trust Score for match popup
@@ -760,6 +843,7 @@ export class MatchService {
     const userAccounts = await db
       .select({
         id: users.id,
+        status: users.status,
         lastActiveAt: users.lastActiveAt,
       })
       .from(users)
@@ -774,15 +858,20 @@ export class MatchService {
       .from(conversations)
       .where(inArray(conversations.matchId, matchIds));
 
-    const items: MatchListItem[] = activeMatches.map((m) => {
+    const items: MatchListItem[] = activeMatches.flatMap((m) => {
       const otherId = m.user1Id === userId ? m.user2Id : m.user1Id;
+      const account = userAccounts.find((u) => u.id === otherId);
+      // Hide deactivated or deleted accounts from mutual Matches list
+      if (!account || account.status !== "active") {
+        return [];
+      }
+
       const prof = userProfiles.find((p) => p.userId === otherId);
       const userPhoto =
         photos.find((p) => p.userId === otherId && p.isPrimary) ||
         photos.find((p) => p.userId === otherId);
       const edu = edus.find((e) => e.userId === otherId);
       const kyc = kycs.find((k) => k.userId === otherId);
-      const account = userAccounts.find((u) => u.id === otherId);
       const conv = activeConvs.find((c) => c.matchId === m.id);
 
       const isOnline = account?.lastActiveAt
@@ -796,29 +885,31 @@ export class MatchService {
         isKycVerified: kyc?.status === "verified",
       });
 
-      return {
-        matchId: m.id,
-        matchedAt: m.matchedAt,
-        status: m.status,
-        hasChatStarted: Boolean(conv),
-        conversationId: conv?.id || null,
-        user: {
-          id: otherId,
-          name: prof?.name || "Matched User",
-          age: calculateAge(prof?.dateOfBirth),
-          heightFt: formatHeightToFeet(prof?.heightCm),
-          city: prof?.city || null,
-          primaryPhoto: userPhoto?.url || null,
-          isOnline,
-          trustScore,
-          education: edu
-            ? {
-              qualification: edu.qualification,
-              profession: edu.profession,
-            }
-            : null,
+      return [
+        {
+          matchId: m.id,
+          matchedAt: m.matchedAt,
+          status: m.status,
+          hasChatStarted: Boolean(conv),
+          conversationId: conv?.id || null,
+          user: {
+            id: otherId,
+            name: prof?.name || "Matched User",
+            age: calculateAge(prof?.dateOfBirth),
+            heightFt: formatHeightToFeet(prof?.heightCm),
+            city: prof?.city || null,
+            primaryPhoto: userPhoto?.url || null,
+            isOnline,
+            trustScore,
+            education: edu
+              ? {
+                qualification: edu.qualification,
+                profession: edu.profession,
+              }
+              : null,
+          },
         },
-      };
+      ];
     });
 
     return { items, total: items.length, page, limit };
@@ -895,6 +986,7 @@ export class MatchService {
         swiperId: swipes.userId,
         createdAt: swipes.createdAt,
         action: swipes.action,
+        seenAt: swipes.seenAt,
       })
       .from(swipes)
       .where(
@@ -908,7 +1000,7 @@ export class MatchService {
       .offset((page - 1) * limit);
 
     if (receivedSwipes.length === 0) {
-      return { items: [], total: 0, page, limit };
+      return { items: [], total: 0, unreadCount: 0, page, limit };
     }
 
     const swiperIds = receivedSwipes.map((s) => s.swiperId);
@@ -941,11 +1033,18 @@ export class MatchService {
       ]),
     );
 
-    const swiperProfiles = await db
-      .select({ ...getTableColumns(profiles), city: locations.city })
-      .from(profiles)
-      .leftJoin(locations, eq(profiles.locationId, locations.id))
-      .where(inArray(profiles.userId, swiperIds));
+    const [activeAccounts, swiperProfiles] = await Promise.all([
+      db
+        .select({ id: users.id })
+        .from(users)
+        .where(and(inArray(users.id, swiperIds), eq(users.status, "active"))),
+      db
+        .select({ ...getTableColumns(profiles), city: locations.city })
+        .from(profiles)
+        .leftJoin(locations, eq(profiles.locationId, locations.id))
+        .where(inArray(profiles.userId, swiperIds)),
+    ]);
+    const activeSwiperIds = new Set(activeAccounts.map((u) => u.id));
 
     const photos = await db
       .select({
@@ -968,7 +1067,10 @@ export class MatchService {
       .from(kycVerifications)
       .where(inArray(kycVerifications.userId, swiperIds));
 
-    const items = receivedSwipes.map((s) => {
+    const items = receivedSwipes.flatMap((s) => {
+      if (!activeSwiperIds.has(s.swiperId)) {
+        return [];
+      }
       const prof = swiperProfiles.find((p) => p.userId === s.swiperId);
       const photo = photos.find((p) => p.userId === s.swiperId);
       const kyc = kycs.find((k) => k.userId === s.swiperId);
@@ -980,21 +1082,47 @@ export class MatchService {
         isKycVerified: kyc?.status === "verified",
       });
 
-      return {
-        userId: s.swiperId,
-        name: prof?.name || "Admirer",
-        age: calculateAge(prof?.dateOfBirth),
-        city: prof?.city || null,
-        photo: photo?.url || null,
-        action: s.action,
-        likedAt: s.createdAt,
-        trustScore,
-        isMatched: activeMatchByPartnerId.has(s.swiperId),
-        matchId: activeMatchByPartnerId.get(s.swiperId) ?? null,
-      };
+      return [
+        {
+          userId: s.swiperId,
+          name: prof?.name || "Admirer",
+          age: calculateAge(prof?.dateOfBirth),
+          city: prof?.city || null,
+          photo: photo?.url || null,
+          action: s.action,
+          likedAt: s.createdAt,
+          isSeen: Boolean(s.seenAt),
+          trustScore,
+          isMatched: activeMatchByPartnerId.has(s.swiperId),
+          matchId: activeMatchByPartnerId.get(s.swiperId) ?? null,
+        },
+      ];
     });
 
-    return { items, total: items.length, page, limit };
+    const unreadCount = items.filter(
+      (item) => !item.isMatched && !item.isSeen,
+    ).length;
+
+    return { items, total: items.length, unreadCount, page, limit };
+  }
+
+  /**
+   * 5b. MARK RECEIVED LIKES AS SEEN
+   */
+  static async markLikesSeen(userId: string): Promise<number> {
+    const updated = await db
+      .update(swipes)
+      .set({ seenAt: new Date() })
+      .where(
+        and(
+          eq(swipes.targetUserId, userId),
+          or(eq(swipes.action, "like"), eq(swipes.action, "superlike")),
+          isNull(swipes.seenAt),
+        ),
+      )
+      .returning({ id: swipes.id });
+
+    return updated.length;
   }
 
   /**
@@ -1068,6 +1196,79 @@ export class MatchService {
   }
 
   /**
+   * 7b. GET BLOCKED USERS LIST
+   */
+  static async getBlockedUsers(userId: string) {
+    const rows = await db
+      .select({
+        userId: blocks.blockedUserId,
+        blockedAt: blocks.createdAt,
+        name: profiles.name,
+        dateOfBirth: profiles.dateOfBirth,
+        city: locations.city,
+        accountStatus: users.status,
+      })
+      .from(blocks)
+      .innerJoin(users, eq(users.id, blocks.blockedUserId))
+      .leftJoin(profiles, eq(profiles.userId, blocks.blockedUserId))
+      .leftJoin(locations, eq(profiles.locationId, locations.id))
+      .where(eq(blocks.userId, userId))
+      .orderBy(desc(blocks.createdAt));
+
+    if (rows.length === 0) {
+      return [];
+    }
+
+    const blockedIds = rows.map((row) => row.userId);
+    const photos = await db
+      .select({
+        userId: profilePhotos.userId,
+        url: profilePhotos.url,
+        isPrimary: profilePhotos.isPrimary,
+      })
+      .from(profilePhotos)
+      .where(
+        and(
+          inArray(profilePhotos.userId, blockedIds),
+          isNull(profilePhotos.deletedAt),
+        ),
+      )
+      .orderBy(desc(profilePhotos.isPrimary), asc(profilePhotos.displayOrder));
+
+    return rows.map((row) => {
+      const photo = photos.find((p) => p.userId === row.userId);
+      const isUnavailable = row.accountStatus !== "active";
+      return {
+        userId: row.userId,
+        name: isUnavailable ? "Account unavailable" : row.name || "User",
+        age: isUnavailable ? null : calculateAge(row.dateOfBirth),
+        city: isUnavailable ? null : row.city || null,
+        primaryPhoto: isUnavailable ? null : photo?.url || null,
+        blockedAt: row.blockedAt,
+      };
+    });
+  }
+
+  /**
+   * 7c. UNBLOCK A USER
+   */
+  static async unblockUser(userId: string, targetUserId: string): Promise<void> {
+    const deleted = await db
+      .delete(blocks)
+      .where(
+        and(eq(blocks.userId, userId), eq(blocks.blockedUserId, targetUserId)),
+      )
+      .returning({ id: blocks.id });
+
+    if (deleted.length === 0) {
+      const error = new Error("Blocked user not found") as AppError;
+      error.statusCode = 404;
+      error.code = "BLOCK_NOT_FOUND";
+      throw error;
+    }
+  }
+
+  /**
    * 9. GET SENT LIKES (For "You Liked" sub-tab in Likes)
    */
   static async getSentLikes({
@@ -1102,11 +1303,18 @@ export class MatchService {
 
     const targetIds = sentSwipes.map((s) => s.targetUserId);
 
-    const targetProfiles = await db
-      .select({ ...getTableColumns(profiles), city: locations.city })
-      .from(profiles)
-      .leftJoin(locations, eq(profiles.locationId, locations.id))
-      .where(inArray(profiles.userId, targetIds));
+    const [activeAccounts, targetProfiles] = await Promise.all([
+      db
+        .select({ id: users.id })
+        .from(users)
+        .where(and(inArray(users.id, targetIds), eq(users.status, "active"))),
+      db
+        .select({ ...getTableColumns(profiles), city: locations.city })
+        .from(profiles)
+        .leftJoin(locations, eq(profiles.locationId, locations.id))
+        .where(inArray(profiles.userId, targetIds)),
+    ]);
+    const activeTargetIds = new Set(activeAccounts.map((u) => u.id));
 
     const photos = await db
       .select({
@@ -1134,7 +1342,10 @@ export class MatchService {
       .from(kycVerifications)
       .where(inArray(kycVerifications.userId, targetIds));
 
-    const items = sentSwipes.map((s) => {
+    const items = sentSwipes.flatMap((s) => {
+      if (!activeTargetIds.has(s.targetUserId)) {
+        return [];
+      }
       const prof = targetProfiles.find((p) => p.userId === s.targetUserId);
       const photo = photos.find((p) => p.userId === s.targetUserId);
       const edu = edus.find((e) => e.userId === s.targetUserId);
@@ -1147,18 +1358,20 @@ export class MatchService {
         isKycVerified: kyc?.status === "verified",
       });
 
-      return {
-        userId: s.targetUserId,
-        name: prof?.name || "Liked User",
-        age: calculateAge(prof?.dateOfBirth),
-        city: prof?.city || null,
-        location: prof?.city ? `Lives in ${prof.city}` : null,
-        profession: edu?.profession || edu?.occupation || null,
-        photo: photo?.url || null,
-        action: s.action,
-        likedAt: s.createdAt,
-        trustScore,
-      };
+      return [
+        {
+          userId: s.targetUserId,
+          name: prof?.name || "Liked User",
+          age: calculateAge(prof?.dateOfBirth),
+          city: prof?.city || null,
+          location: prof?.city ? `Lives in ${prof.city}` : null,
+          profession: edu?.profession || edu?.occupation || null,
+          photo: photo?.url || null,
+          action: s.action,
+          likedAt: s.createdAt,
+          trustScore,
+        },
+      ];
     });
 
     return { items, total: items.length, page, limit };
@@ -1203,7 +1416,11 @@ export class MatchService {
         ...previousSwipes.map((swipe) => swipe.targetUserId),
       ]),
     );
-    const requiredGender = getOppositeGender(viewer?.gender);
+    const preferredGenders = normalizePreferredGenders(
+      preferences?.preferredGenders,
+    );
+    const requiredGender =
+      preferredGenders.size === 0 ? getOppositeGender(viewer?.gender) : null;
 
     const candidateUsers = await db
       .select({
@@ -1253,76 +1470,31 @@ export class MatchService {
       ...preferredInterestIds,
     ]);
 
-    const minAge = preferences?.minAge ?? 18;
-    const maxAge = preferences?.maxAge ?? 60;
     const maxDistanceKm = preferences?.maxDistanceKm ?? 50;
-    const preferredGenders = new Set(
-      (preferences?.preferredGenders ?? []).map((gender) =>
-        gender.trim().toLowerCase(),
-      ),
+    const religionPreferences = normalizeReligionPreferences(
+      preferences?.religionPreferences,
     );
-    const religionPreferences = (preferences?.religionPreferences ?? [])
-      .map((religion) => religion.trim().toLowerCase())
-      .filter(
-        (religion) =>
-          religion.length > 0 &&
-          religion !== "open to all" &&
-          religion !== "any" &&
-          religion !== "no preference",
-      );
 
     const getDistanceKm = (
       latitude: number | null,
       longitude: number | null,
-    ): number | null => {
-      if (
-        viewer?.latitude == null ||
-        viewer.longitude == null ||
-        latitude == null ||
-        longitude == null
-      ) {
-        return null;
-      }
-      const radians = (degrees: number) => (degrees * Math.PI) / 180;
-      const latitudeDelta = radians(latitude - viewer.latitude);
-      const longitudeDelta = radians(longitude - viewer.longitude);
-      const haversine =
-        Math.sin(latitudeDelta / 2) ** 2 +
-        Math.cos(radians(viewer.latitude)) *
-        Math.cos(radians(latitude)) *
-        Math.sin(longitudeDelta / 2) ** 2;
-      return (
-        6371 * 2 * Math.atan2(Math.sqrt(haversine), Math.sqrt(1 - haversine))
+    ): number | null =>
+      calculateDistanceKm(
+        viewer?.latitude,
+        viewer?.longitude,
+        latitude,
+        longitude,
       );
-    };
 
-    const eligibleCandidates = candidateUsers.filter((candidate) => {
-      const age = calculateAge(candidate.dateOfBirth);
-      if (age === null || age < minAge || age > maxAge) return false;
-      if (
-        requiredGender &&
-        candidate.gender.trim().toLowerCase() !== requiredGender
-      ) {
-        return false;
-      }
-      if (
-        preferredGenders.size > 0 &&
-        !preferredGenders.has(candidate.gender.trim().toLowerCase())
-      ) {
-        return false;
-      }
-      if (preferences?.verifiedOnly && !candidate.isVerified) return false;
-      if (
-        religionPreferences.length > 0 &&
-        (!candidate.religion ||
-          !religionPreferences.includes(
-            candidate.religion.trim().toLowerCase(),
-          ))
-      ) {
-        return false;
-      }
-      return true;
-    });
+    const eligibleCandidates = candidateUsers.filter((candidate) =>
+      matchesCandidatePreferences(candidate, {
+        viewerGender: viewer?.gender,
+        viewerLatitude: viewer?.latitude,
+        viewerLongitude: viewer?.longitude,
+        preferences,
+        enforceDistance: false,
+      }),
+    );
 
     if (eligibleCandidates.length === 0) {
       return {
@@ -1363,7 +1535,11 @@ export class MatchService {
       })
       .from(profilePhotos)
       .where(inArray(profilePhotos.userId, candidateIds))
-      .orderBy(desc(profilePhotos.isPrimary), profilePhotos.displayOrder);
+      .orderBy(
+        desc(profilePhotos.isPrimary),
+        asc(profilePhotos.displayOrder),
+        desc(profilePhotos.createdAt),
+      );
 
     const candidateEdu = await db
       .select()
@@ -1563,7 +1739,7 @@ export class MatchService {
     await db.insert(reports).values({
       reporterId: userId,
       reportedUserId: targetUserId,
-      reason,
+      reason: reason.trim().slice(0, 50) || "other",
       description: description || null,
       status: "pending",
     });
@@ -1576,19 +1752,6 @@ export class MatchService {
     await db.delete(swipes).where(eq(swipes.userId, userId));
   }
 
-  // In-memory store for recent profile views (per profile owner)
-  private static profileViewersMap: Map<
-    string,
-    Array<{
-      id: string;
-      name: string;
-      subtitle: string;
-      time: string;
-      avatar: string | null;
-      viewedAt: Date;
-    }>
-  > = new Map();
-
   /**
    * 13. RECORD PROFILE VIEW & EMIT REAL-TIME NOTIFICATION
    */
@@ -1597,46 +1760,66 @@ export class MatchService {
       return null;
     }
 
-    const [viewerProfile] = await db
-      .select({ name: profiles.name, bio: profiles.bio })
-      .from(profiles)
-      .where(eq(profiles.userId, viewerId))
-      .limit(1);
-
-    const [primaryPhoto] = await db
-      .select({ url: profilePhotos.url })
-      .from(profilePhotos)
-      .where(
-        and(
-          eq(profilePhotos.userId, viewerId),
-          eq(profilePhotos.isPrimary, true),
-        ),
-      )
-      .limit(1);
-
     const now = new Date();
+
+    await db
+      .insert(profileViews)
+      .values({
+        viewerId,
+        viewedUserId,
+        viewedAt: now,
+        seenAt: null,
+      })
+      .onConflictDoUpdate({
+        target: [profileViews.viewerId, profileViews.viewedUserId],
+        set: {
+          viewedAt: now,
+          seenAt: null,
+        },
+      });
+
+    const [[viewerProfile], [primaryPhoto], unseenRows] = await Promise.all([
+      db
+        .select({ name: profiles.name, city: locations.city })
+        .from(profiles)
+        .leftJoin(locations, eq(profiles.locationId, locations.id))
+        .where(eq(profiles.userId, viewerId))
+        .limit(1),
+      db
+        .select({ url: profilePhotos.url })
+        .from(profilePhotos)
+        .where(
+          and(
+            eq(profilePhotos.userId, viewerId),
+            eq(profilePhotos.isPrimary, true),
+          ),
+        )
+        .limit(1),
+      db
+        .select({ id: profileViews.id })
+        .from(profileViews)
+        .where(
+          and(
+            eq(profileViews.viewedUserId, viewedUserId),
+            isNull(profileViews.seenAt),
+          ),
+        ),
+    ]);
+
+    const citySuffix = viewerProfile?.city ? ` • ${viewerProfile.city}` : "";
     const viewerItem = {
       id: viewerId,
       name: viewerProfile?.name || "Someone",
-      subtitle: viewerProfile?.bio || "Viewed your profile",
-      time: "Just now",
+      subtitle: `Viewed your profile${citySuffix}`,
+      time: formatViewerTimeAgo(now),
       avatar: primaryPhoto?.url || null,
-      viewedAt: now,
+      viewedAt: now.toISOString(),
+      isSeen: false,
+      unreadCount: unseenRows.length,
     };
 
-    const existing = this.profileViewersMap.get(viewedUserId) || [];
-    const updated = [
-      viewerItem,
-      ...existing.filter((v) => v.id !== viewerId),
-    ].slice(0, 50);
-    this.profileViewersMap.set(viewedUserId, updated);
-
-    // Emit real-time WebSocket event to the profile owner!
-    SocketService.emitToUser(viewedUserId, "profile_viewed", {
-      ...viewerItem,
-      viewedAt: now.toISOString(),
-      unreadCount: updated.length,
-    });
+    // Emit real-time WebSocket event to the profile owner
+    SocketService.emitToUser(viewedUserId, "profile_viewed", viewerItem);
 
     return viewerItem;
   }
@@ -1645,30 +1828,90 @@ export class MatchService {
    * 14. GET RECENT PROFILE VIEWERS
    */
   static async getProfileViewers(userId: string) {
-    return this.profileViewersMap.get(userId) || [];
+    const viewRows = await db
+      .select({
+        viewerId: profileViews.viewerId,
+        viewedAt: profileViews.viewedAt,
+        seenAt: profileViews.seenAt,
+      })
+      .from(profileViews)
+      .where(eq(profileViews.viewedUserId, userId))
+      .orderBy(desc(profileViews.viewedAt))
+      .limit(50);
+
+    if (viewRows.length === 0) {
+      return [];
+    }
+
+    const viewerIds = viewRows.map((row) => row.viewerId);
+
+    const [activeAccounts, viewerProfiles, photos] = await Promise.all([
+      db
+        .select({ id: users.id })
+        .from(users)
+        .where(and(inArray(users.id, viewerIds), eq(users.status, "active"))),
+      db
+        .select({
+          userId: profiles.userId,
+          name: profiles.name,
+          city: locations.city,
+        })
+        .from(profiles)
+        .leftJoin(locations, eq(profiles.locationId, locations.id))
+        .where(inArray(profiles.userId, viewerIds)),
+      db
+        .select({
+          userId: profilePhotos.userId,
+          url: profilePhotos.url,
+        })
+        .from(profilePhotos)
+        .where(
+          and(
+            inArray(profilePhotos.userId, viewerIds),
+            eq(profilePhotos.isPrimary, true),
+          ),
+        ),
+    ]);
+    const activeViewerIds = new Set(activeAccounts.map((u) => u.id));
+
+    return viewRows.flatMap((row) => {
+      if (!activeViewerIds.has(row.viewerId)) {
+        return [];
+      }
+      const prof = viewerProfiles.find((p) => p.userId === row.viewerId);
+      const photo = photos.find((p) => p.userId === row.viewerId);
+      const citySuffix = prof?.city ? ` • ${prof.city}` : "";
+
+      return [
+        {
+          id: row.viewerId,
+          name: prof?.name || "Someone",
+          subtitle: `Viewed your profile${citySuffix}`,
+          time: formatViewerTimeAgo(row.viewedAt),
+          avatar: photo?.url || null,
+          viewedAt: row.viewedAt.toISOString(),
+          isSeen: Boolean(row.seenAt),
+        },
+      ];
+    });
   }
 
   /**
-   * 15. GET CONSOLIDATED BADGE COUNTS
+   * 15. MARK PROFILE VIEWERS AS SEEN
    */
-  static async getBadgeCounts(userId: string) {
-    const [likesCountResult] = await db
-      .select({ count: sql<number>`count(*)` })
-      .from(swipes)
+  static async markProfileViewersSeen(userId: string): Promise<number> {
+    const updated = await db
+      .update(profileViews)
+      .set({ seenAt: new Date() })
       .where(
         and(
-          eq(swipes.targetUserId, userId),
-          or(eq(swipes.action, "like"), eq(swipes.action, "superlike")),
+          eq(profileViews.viewedUserId, userId),
+          isNull(profileViews.seenAt),
         ),
-      );
+      )
+      .returning({ id: profileViews.id });
 
-    const viewers = this.profileViewersMap.get(userId) || [];
-
-    return {
-      likesCount: Number(likesCountResult?.count || 0),
-      unreadChatsCount: 0,
-      unreadViewersCount: viewers.length,
-    };
+    return updated.length;
   }
 }
 

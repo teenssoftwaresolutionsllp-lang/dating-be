@@ -711,3 +711,35 @@ export const profileViews = pgTable(
 
 export type ProfileView = typeof profileViews.$inferSelect;
 export type NewProfileView = typeof profileViews.$inferInsert;
+
+/**
+ * support_reports
+ * User-submitted problem reports and support complaints from Settings -> Report a Problem.
+ */
+export const supportReports = pgTable(
+  "support_reports",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    category: varchar("category", { length: 50 }).notNull(),
+    subject: varchar("subject", { length: 150 }).notNull(),
+    description: text("description").notNull(),
+    status: varchar("status", { length: 20 }).default("open").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    index("support_reports_user_id_idx").on(table.userId),
+    index("support_reports_status_idx").on(table.status),
+    index("support_reports_created_at_idx").on(table.createdAt),
+  ],
+);
+
+export type SupportReport = typeof supportReports.$inferSelect;
+export type NewSupportReport = typeof supportReports.$inferInsert;

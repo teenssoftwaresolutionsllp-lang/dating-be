@@ -84,11 +84,14 @@ router.post(
  *         application/json:
  *           schema:
  *             type: object
- *             required: [query]
+ *             required: [input]
  *             properties:
- *               query:
+ *               input:
  *                 type: string
  *                 example: "Mumbai"
+ *               sessionToken:
+ *                 type: string
+ *                 format: uuid
  *     responses:
  *       200:
  *         description: Autocomplete suggestions returned
@@ -121,9 +124,9 @@ router.post(
  *               placeId:
  *                 type: string
  *                 example: "ChIJwe1EZjDG5zsRaYxkjY_tpF0"
- *               displayName:
+ *               sessionToken:
  *                 type: string
- *                 example: "Mumbai, Maharashtra, India"
+ *                 format: uuid
  *     responses:
  *       200:
  *         description: Location saved

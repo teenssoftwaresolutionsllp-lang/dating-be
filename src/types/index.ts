@@ -275,6 +275,7 @@ export interface SendMessageResult {
 }
 
 export interface ConversationHistory extends PaginatedResult<MessageRecord> {
+  matchId?: string | null;
   isMatched: boolean;
   messagesRemaining: number | null;
   isUnavailable?: boolean;
@@ -290,6 +291,7 @@ export interface GetConversationParams {
 
 export interface ConversationSummary {
   conversationId: string;
+  matchId?: string | null;
   partner: {
     id: string;
     name: string;

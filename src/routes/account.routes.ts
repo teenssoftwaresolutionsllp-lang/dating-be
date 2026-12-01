@@ -2,6 +2,10 @@ import { Router } from "express";
 import AccountController from "../controllers/account.controller";
 import { authenticate } from "../middleware/auth.middleware";
 import { asyncHandler } from "../middleware/error.middleware";
+import {
+  otpSendIpLimiter,
+  otpVerifyIpLimiter,
+} from "../middleware/rate-limit.middleware";
 import { validateBody } from "../middleware/validation.middleware";
 import { confirmAccountDeletionSchema } from "../validation";
 
@@ -48,6 +52,7 @@ router.post("/deactivate", asyncHandler(AccountController.deactivate));
  */
 router.post(
   "/deletion-otp",
+  otpSendIpLimiter,
   asyncHandler(AccountController.requestDeletionOtp),
 );
 
@@ -82,6 +87,7 @@ router.post(
  */
 router.post(
   "/delete",
+  otpVerifyIpLimiter,
   validateBody(confirmAccountDeletionSchema),
   asyncHandler(AccountController.confirmDeletion),
 );

@@ -30,6 +30,7 @@ const swaggerDocument = {
   },
   security: [{ bearerAuth: [] }],
   tags: [
+    { name: "Health", description: "Health check and status endpoints" },
     { name: "Auth", description: "Authentication, OTP, and session management" },
     { name: "Account", description: "Account deactivation and deletion" },
     { name: "Profile", description: "User profile, onboarding, KYC, and photos" },
@@ -40,11 +41,24 @@ const swaggerDocument = {
     { name: "Users", description: "User device and push notification management" },
   ],
   paths: {
+    // ===================== HEALTH =====================
+    "/api/v1/health": {
+      get: {
+        tags: ["Health"],
+        summary: "API health check",
+        security: [],
+        responses: {
+          200: { description: "API is healthy" },
+        },
+      },
+    },
+
     // ===================== AUTH =====================
     "/api/v1/auth/send-otp": {
       post: {
         tags: ["Auth"],
         summary: "Send a 4-digit OTP to a mobile number",
+        security: [],
         requestBody: {
           required: true,
           content: {
@@ -55,6 +69,7 @@ const swaggerDocument = {
                 properties: {
                   phone: { type: "string", example: "9876543210", description: "10-digit mobile number without country code" },
                   countryCode: { type: "string", example: "+91", default: "+91" },
+                  preferredLanguage: { type: "string", enum: ["en", "te"], example: "en" },
                 },
               },
             },
@@ -63,6 +78,7 @@ const swaggerDocument = {
         responses: {
           200: { description: "OTP sent successfully" },
           400: { description: "Validation error" },
+          429: { description: "Too many requests - cooldown, hourly/daily quota, or IP rate limit exceeded" },
         },
       },
     },
@@ -70,6 +86,7 @@ const swaggerDocument = {
       post: {
         tags: ["Auth"],
         summary: "Resend OTP (30-second cooldown enforced)",
+        security: [],
         requestBody: {
           required: true,
           content: {
@@ -80,6 +97,7 @@ const swaggerDocument = {
                 properties: {
                   phone: { type: "string", example: "9876543210", description: "10-digit mobile number without country code" },
                   countryCode: { type: "string", example: "+91", default: "+91" },
+                  preferredLanguage: { type: "string", enum: ["en", "te"], example: "en" },
                 },
               },
             },
@@ -87,7 +105,7 @@ const swaggerDocument = {
         },
         responses: {
           200: { description: "OTP resent successfully" },
-          429: { description: "Too many requests - cooldown active" },
+          429: { description: "Too many requests - cooldown, hourly/daily quota, or IP rate limit exceeded" },
         },
       },
     },
@@ -95,6 +113,7 @@ const swaggerDocument = {
       post: {
         tags: ["Auth"],
         summary: "Verify OTP and receive JWT tokens",
+        security: [],
         requestBody: {
           required: true,
           content: {
@@ -106,6 +125,7 @@ const swaggerDocument = {
                   phone: { type: "string", example: "9876543210", description: "10-digit mobile number without country code" },
                   countryCode: { type: "string", example: "+91", default: "+91" },
                   otp: { type: "string", example: "1234" },
+                  preferredLanguage: { type: "string", enum: ["en", "te"], example: "en" },
                 },
               },
             },
@@ -123,8 +143,14 @@ const swaggerDocument = {
                     data: {
                       type: "object",
                       properties: {
-                        accessToken: { type: "string" },
-                        refreshToken: { type: "string" },
+                        isNewUser: { type: "boolean" },
+                        tokens: {
+                          type: "object",
+                          properties: {
+                            accessToken: { type: "string" },
+                            expiresIn: { type: "string" },
+                          },
+                        },
                       },
                     },
                   },
@@ -133,6 +159,7 @@ const swaggerDocument = {
             },
           },
           400: { description: "Invalid or expired OTP" },
+          429: { description: "Too many verification attempts from this IP" },
         },
       },
     },
@@ -140,6 +167,7 @@ const swaggerDocument = {
       post: {
         tags: ["Auth"],
         summary: "Get a new access token using refresh token",
+        security: [],
         requestBody: {
           content: {
             "application/json": {
@@ -163,6 +191,20 @@ const swaggerDocument = {
         tags: ["Auth"],
         summary: "Logout - revoke current session",
         security: [{ bearerAuth: [] }],
+        requestBody: {
+          required: false,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  refreshToken: { type: "string" },
+                  pushToken: { type: "string" },
+                },
+              },
+            },
+          },
+        },
         responses: {
           200: { description: "Logged out successfully" },
           401: { description: "Unauthorized" },
@@ -215,6 +257,7 @@ const swaggerDocument = {
         responses: {
           200: { description: "Deletion OTP sent to registered phone" },
           401: { description: "Unauthorized" },
+          429: { description: "Too many requests - cooldown, quota, or IP rate limit exceeded" },
         },
       },
     },
@@ -242,6 +285,7 @@ const swaggerDocument = {
           202: { description: "Account deleted, media cleanup pending" },
           400: { description: "Invalid OTP" },
           401: { description: "Unauthorized" },
+          429: { description: "Too many deletion OTP attempts" },
         },
       },
     },
@@ -321,6 +365,7 @@ const swaggerDocument = {
       get: {
         tags: ["Profile"],
         summary: "Get list of available languages for onboarding",
+        security: [],
         responses: { 200: { description: "Languages list returned" } },
       },
       patch: {
@@ -351,6 +396,7 @@ const swaggerDocument = {
       get: {
         tags: ["Profile"],
         summary: "Get list of available interests for onboarding",
+        security: [],
         responses: { 200: { description: "Interests list returned" } },
       },
       put: {
@@ -469,11 +515,12 @@ const swaggerDocument = {
             "multipart/form-data": {
               schema: {
                 type: "object",
-                required: ["documentPhoto", "selfiePhoto"],
+                required: ["documentPhoto", "selfiePhoto", "documentType"],
                 properties: {
                   documentPhoto: { type: "string", format: "binary" },
                   selfiePhoto: { type: "string", format: "binary" },
                   documentType: { type: "string", example: "aadhar" },
+                  documentNumber: { type: "string", example: "123456789012" },
                 },
               },
             },
@@ -536,13 +583,15 @@ const swaggerDocument = {
                 required: ["photo"],
                 properties: {
                   photo: { type: "array", items: { type: "string", format: "binary" } },
+                  isPrimary: { type: "boolean" },
+                  replaceAll: { type: "boolean" },
                 },
               },
             },
           },
         },
         responses: {
-          200: { description: "Photos uploaded" },
+          201: { description: "Photos uploaded" },
           401: { description: "Unauthorized" },
         },
       },
@@ -557,12 +606,39 @@ const swaggerDocument = {
       },
     },
     "/api/v1/profile/photos/{photoId}": {
+      patch: {
+        tags: ["Profile"],
+        summary: "Replace an existing profile photo",
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { in: "path", name: "photoId", required: true, schema: { type: "string", format: "uuid" }, description: "Photo ID to replace" },
+        ],
+        requestBody: {
+          required: true,
+          content: {
+            "multipart/form-data": {
+              schema: {
+                type: "object",
+                required: ["photo"],
+                properties: {
+                  photo: { type: "string", format: "binary" },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          200: { description: "Photo replaced" },
+          401: { description: "Unauthorized" },
+          404: { description: "Photo not found" },
+        },
+      },
       delete: {
         tags: ["Profile"],
         summary: "Delete a profile photo",
         security: [{ bearerAuth: [] }],
         parameters: [
-          { in: "path", name: "photoId", required: true, schema: { type: "string" }, description: "Photo ID to delete" },
+          { in: "path", name: "photoId", required: true, schema: { type: "string", format: "uuid" }, description: "Photo ID to delete" },
         ],
         responses: {
           200: { description: "Photo deleted" },
@@ -638,7 +714,7 @@ const swaggerDocument = {
                 type: "object",
                 required: ["locationId"],
                 properties: {
-                  locationId: { type: "string", example: "loc_mumbai" },
+                  locationId: { type: "string", format: "uuid", example: "00000000-0000-4000-8000-000000000001", description: "UUID from GET /api/v1/locations/popular" },
                 },
               },
             },
@@ -664,6 +740,7 @@ const swaggerDocument = {
                 required: ["input"],
                 properties: {
                   input: { type: "string", example: "Mumbai" },
+                  sessionToken: { type: "string", format: "uuid" },
                 },
               },
             },
@@ -689,7 +766,7 @@ const swaggerDocument = {
                 required: ["placeId"],
                 properties: {
                   placeId: { type: "string", example: "ChIJwe1EZjDG5zsRaYxkjY_tpF0" },
-                  displayName: { type: "string", example: "Mumbai, Maharashtra, India" },
+                  sessionToken: { type: "string", format: "uuid" },
                 },
               },
             },
@@ -717,6 +794,10 @@ const swaggerDocument = {
         tags: ["Match"],
         summary: "Get discovery feed (candidate cards with Trust Score)",
         security: [{ bearerAuth: [] }],
+        parameters: [
+          { in: "query", name: "page", schema: { type: "integer", default: 1 } },
+          { in: "query", name: "limit", schema: { type: "integer", default: 10 } },
+        ],
         responses: {
           200: { description: "Discovery feed returned" },
           401: { description: "Unauthorized" },
@@ -756,10 +837,10 @@ const swaggerDocument = {
             "application/json": {
               schema: {
                 type: "object",
-                required: ["targetUserId", "action"],
+                required: ["targetUserId", "direction"],
                 properties: {
-                  targetUserId: { type: "string", example: "usr_abc123" },
-                  action: { type: "string", enum: ["like", "dislike", "superlike"], example: "like" },
+                  targetUserId: { type: "string", format: "uuid", example: "00000000-0000-4000-8000-000000000001" },
+                  direction: { type: "string", enum: ["like", "dislike", "superlike"], example: "like" },
                 },
               },
             },
@@ -767,6 +848,7 @@ const swaggerDocument = {
         },
         responses: {
           200: { description: "Swipe recorded" },
+          400: { description: "Validation error" },
           401: { description: "Unauthorized" },
         },
       },
@@ -776,6 +858,10 @@ const swaggerDocument = {
         tags: ["Match"],
         summary: "Get all mutual matches",
         security: [{ bearerAuth: [] }],
+        parameters: [
+          { in: "query", name: "page", schema: { type: "integer", default: 1 } },
+          { in: "query", name: "limit", schema: { type: "integer", default: 20 } },
+        ],
         responses: {
           200: { description: "Matches list returned" },
           401: { description: "Unauthorized" },
@@ -787,8 +873,23 @@ const swaggerDocument = {
         tags: ["Match"],
         summary: "Get list of users who liked the authenticated user",
         security: [{ bearerAuth: [] }],
+        parameters: [
+          { in: "query", name: "page", schema: { type: "integer", default: 1 } },
+          { in: "query", name: "limit", schema: { type: "integer", default: 20 } },
+        ],
         responses: {
           200: { description: "Received likes list returned" },
+          401: { description: "Unauthorized" },
+        },
+      },
+    },
+    "/api/v1/matches/likes/mark-seen": {
+      post: {
+        tags: ["Match"],
+        summary: "Mark all received likes as seen",
+        security: [{ bearerAuth: [] }],
+        responses: {
+          200: { description: "Received likes marked as seen" },
           401: { description: "Unauthorized" },
         },
       },
@@ -798,6 +899,10 @@ const swaggerDocument = {
         tags: ["Match"],
         summary: "Get list of users the authenticated user has liked",
         security: [{ bearerAuth: [] }],
+        parameters: [
+          { in: "query", name: "page", schema: { type: "integer", default: 1 } },
+          { in: "query", name: "limit", schema: { type: "integer", default: 20 } },
+        ],
         responses: {
           200: { description: "Sent likes list returned" },
           401: { description: "Unauthorized" },
@@ -817,7 +922,7 @@ const swaggerDocument = {
                 type: "object",
                 required: ["targetUserId"],
                 properties: {
-                  targetUserId: { type: "string", example: "usr_xyz789" },
+                  targetUserId: { type: "string", format: "uuid", example: "00000000-0000-4000-8000-000000000001" },
                 },
               },
             },
@@ -826,6 +931,33 @@ const swaggerDocument = {
         responses: {
           200: { description: "User blocked" },
           401: { description: "Unauthorized" },
+        },
+      },
+    },
+    "/api/v1/matches/blocked": {
+      get: {
+        tags: ["Match"],
+        summary: "Get list of users blocked by the authenticated user",
+        security: [{ bearerAuth: [] }],
+        responses: {
+          200: { description: "Blocked users list returned" },
+          401: { description: "Unauthorized" },
+        },
+      },
+    },
+    "/api/v1/matches/block/{targetUserId}": {
+      delete: {
+        tags: ["Match"],
+        summary: "Unblock a previously blocked user",
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { in: "path", name: "targetUserId", required: true, schema: { type: "string", format: "uuid" }, description: "Blocked user ID" },
+        ],
+        responses: {
+          200: { description: "User unblocked" },
+          400: { description: "Invalid targetUserId" },
+          401: { description: "Unauthorized" },
+          404: { description: "Blocked user not found" },
         },
       },
     },
@@ -842,8 +974,9 @@ const swaggerDocument = {
                 type: "object",
                 required: ["targetUserId", "reason"],
                 properties: {
-                  targetUserId: { type: "string", example: "usr_xyz789" },
+                  targetUserId: { type: "string", format: "uuid", example: "00000000-0000-4000-8000-000000000001" },
                   reason: { type: "string", example: "Inappropriate content" },
+                  description: { type: "string", example: "Optional additional details" },
                 },
               },
             },
@@ -868,7 +1001,7 @@ const swaggerDocument = {
                 type: "object",
                 required: ["viewedUserId"],
                 properties: {
-                  viewedUserId: { type: "string", example: "usr_abc123" },
+                  viewedUserId: { type: "string", format: "uuid", example: "00000000-0000-4000-8000-000000000001" },
                 },
               },
             },
@@ -891,13 +1024,24 @@ const swaggerDocument = {
         },
       },
     },
+    "/api/v1/matches/profile-viewers/mark-seen": {
+      post: {
+        tags: ["Match"],
+        summary: "Mark all unseen profile viewers as seen",
+        security: [{ bearerAuth: [] }],
+        responses: {
+          200: { description: "Profile viewers marked as seen" },
+          401: { description: "Unauthorized" },
+        },
+      },
+    },
     "/api/v1/matches/{matchId}/chat": {
       post: {
         tags: ["Match"],
         summary: "Start a chat with a match",
         security: [{ bearerAuth: [] }],
         parameters: [
-          { in: "path", name: "matchId", required: true, schema: { type: "string" }, description: "Match ID" },
+          { in: "path", name: "matchId", required: true, schema: { type: "string", format: "uuid" }, description: "Match ID" },
         ],
         responses: {
           200: { description: "Chat started" },
@@ -912,7 +1056,7 @@ const swaggerDocument = {
         summary: "Unmatch a user",
         security: [{ bearerAuth: [] }],
         parameters: [
-          { in: "path", name: "matchId", required: true, schema: { type: "string" }, description: "Match ID" },
+          { in: "path", name: "matchId", required: true, schema: { type: "string", format: "uuid" }, description: "Match ID" },
         ],
         responses: {
           200: { description: "Unmatched successfully" },
@@ -934,18 +1078,19 @@ const swaggerDocument = {
             "application/json": {
               schema: {
                 type: "object",
-                required: ["recipientId", "content"],
+                required: ["receiverId", "content"],
                 properties: {
-                  recipientId: { type: "string", example: "usr_abc123" },
+                  receiverId: { type: "string", format: "uuid", example: "00000000-0000-4000-8000-000000000001" },
                   content: { type: "string", example: "Hey, how are you?" },
-                  mediaUrl: { type: "string", description: "Optional media URL" },
+                  messageType: { type: "string", enum: ["text", "image", "audio"], default: "text", example: "text" },
                 },
               },
             },
           },
         },
         responses: {
-          200: { description: "Message sent" },
+          201: { description: "Message sent" },
+          400: { description: "Validation error" },
           401: { description: "Unauthorized" },
         },
       },
@@ -965,10 +1110,24 @@ const swaggerDocument = {
         summary: "Like (star) a conversation",
         security: [{ bearerAuth: [] }],
         parameters: [
-          { in: "path", name: "userId", required: true, schema: { type: "string" }, description: "Conversation partner user ID" },
+          { in: "path", name: "userId", required: true, schema: { type: "string", format: "uuid" }, description: "Conversation partner user ID" },
         ],
         responses: {
           200: { description: "Conversation liked" },
+          401: { description: "Unauthorized" },
+        },
+      },
+    },
+    "/api/v1/messages/{userId}/read": {
+      post: {
+        tags: ["Messages"],
+        summary: "Mark all incoming messages in a conversation as read",
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          { in: "path", name: "userId", required: true, schema: { type: "string", format: "uuid" }, description: "Conversation partner user ID" },
+        ],
+        responses: {
+          200: { description: "Conversation marked as read" },
           401: { description: "Unauthorized" },
         },
       },
@@ -979,7 +1138,9 @@ const swaggerDocument = {
         summary: "Get conversation messages with a specific user",
         security: [{ bearerAuth: [] }],
         parameters: [
-          { in: "path", name: "userId", required: true, schema: { type: "string" }, description: "Conversation partner user ID" },
+          { in: "path", name: "userId", required: true, schema: { type: "string", format: "uuid" }, description: "Conversation partner user ID" },
+          { in: "query", name: "page", schema: { type: "integer", default: 1 } },
+          { in: "query", name: "limit", schema: { type: "integer", default: 50 } },
         ],
         responses: {
           200: { description: "Conversation messages returned" },
@@ -993,7 +1154,7 @@ const swaggerDocument = {
         summary: "Delete a message",
         security: [{ bearerAuth: [] }],
         parameters: [
-          { in: "path", name: "messageId", required: true, schema: { type: "string" }, description: "Message ID to delete" },
+          { in: "path", name: "messageId", required: true, schema: { type: "string", format: "uuid" }, description: "Message ID to delete" },
         ],
         responses: {
           200: { description: "Message deleted" },
@@ -1017,7 +1178,7 @@ const swaggerDocument = {
                 type: "object",
                 required: ["receiverId"],
                 properties: {
-                  receiverId: { type: "string", example: "usr_abc123" },
+                  receiverId: { type: "string", format: "uuid", example: "00000000-0000-4000-8000-000000000001" },
                   callType: { type: "string", enum: ["audio", "video"], example: "video" },
                 },
               },
@@ -1025,7 +1186,7 @@ const swaggerDocument = {
           },
         },
         responses: {
-          200: { description: "Call initiated, Agora token returned" },
+          201: { description: "Call initiated, Agora token returned" },
           401: { description: "Unauthorized" },
         },
       },
@@ -1099,8 +1260,21 @@ const swaggerDocument = {
         summary: "End an active call",
         security: [{ bearerAuth: [] }],
         parameters: [
-          { in: "path", name: "callId", required: true, schema: { type: "string" }, description: "Call ID" },
+          { in: "path", name: "callId", required: true, schema: { type: "string", format: "uuid" }, description: "Call ID" },
         ],
+        requestBody: {
+          required: false,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  durationSeconds: { type: "number", example: 120 },
+                },
+              },
+            },
+          },
+        },
         responses: {
           200: { description: "Call ended" },
           401: { description: "Unauthorized" },
@@ -1114,7 +1288,7 @@ const swaggerDocument = {
         summary: "Get the status of a call",
         security: [{ bearerAuth: [] }],
         parameters: [
-          { in: "path", name: "callId", required: true, schema: { type: "string" }, description: "Call ID" },
+          { in: "path", name: "callId", required: true, schema: { type: "string", format: "uuid" }, description: "Call ID" },
         ],
         responses: {
           200: { description: "Call status returned" },
@@ -1166,8 +1340,62 @@ const swaggerDocument = {
         tags: ["Users"],
         summary: "Update notification channel settings",
         security: [{ bearerAuth: [] }],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  pushEnabled: { type: "boolean", example: true },
+                  newMatches: { type: "boolean", example: true },
+                  newMessages: { type: "boolean", example: true },
+                  newLikes: { type: "boolean", example: true },
+                  marketing: { type: "boolean", example: false },
+                },
+              },
+            },
+          },
+        },
         responses: {
           200: { description: "Notification settings updated" },
+          401: { description: "Unauthorized" },
+        },
+      },
+    },
+    "/api/v1/users/report-problem": {
+      post: {
+        tags: ["Users"],
+        summary: "Submit a problem or support report",
+        security: [{ bearerAuth: [] }],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                required: ["category", "subject", "description"],
+                properties: {
+                  category: { type: "string", example: "bug" },
+                  subject: { type: "string", example: "Chat messages delayed" },
+                  description: { type: "string", example: "Messages took over 30 seconds to appear after sending." },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          201: { description: "Problem report submitted" },
+          400: { description: "Validation error" },
+          401: { description: "Unauthorized" },
+        },
+      },
+      get: {
+        tags: ["Users"],
+        summary: "Get problem reports submitted by the authenticated user",
+        security: [{ bearerAuth: [] }],
+        responses: {
+          200: { description: "Problem reports retrieved" },
           401: { description: "Unauthorized" },
         },
       },

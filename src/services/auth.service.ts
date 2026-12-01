@@ -9,6 +9,7 @@ import { generateOTP, sendSmsOTP } from "../utils/otp";
 import { generateTokens, verifyRefreshToken } from "../utils/jwt";
 import AuthRepository from "../repositories/auth.repository";
 import AccountRepository from "../repositories/account.repository";
+import { evaluateOtpQuota } from "./otp-spam.rules";
 import { SocketService } from "./socket.service";
 
 import type {
@@ -81,6 +82,34 @@ export class AuthService {
     };
   }
 
+  private static async assertOtpRequestAllowed(
+    fullPhone: string,
+    purpose: string,
+    now: Date,
+  ): Promise<void> {
+    const usage = await AuthRepository.getOtpUsageStats(
+      fullPhone,
+      purpose,
+      now,
+    );
+    const quota = evaluateOtpQuota({
+      now,
+      latestCreatedAt: usage.latestCreatedAt,
+      hourlyCount: usage.hourlyCount,
+      dailyCount: usage.dailyCount,
+    });
+
+    if (!quota.allowed) {
+      const error = new Error(quota.message) as AppError;
+      error.statusCode = 429;
+      error.code = quota.code;
+      if (quota.remainingSeconds !== undefined) {
+        error.remainingSeconds = quota.remainingSeconds;
+      }
+      throw error;
+    }
+  }
+
   /**
    * Screen 2: Send 4-digit Mobile OTP
    */
@@ -92,28 +121,12 @@ export class AuthService {
     const fullPhone = `${countryCode}${localPhone}`;
     const now = new Date();
 
-    // Check for existing active OTP with cooldown (30s)
-    const latestOtpRecord = await AuthRepository.findLatestActiveOtp(
+    // Enforce 30s cooldown plus hourly and daily per-phone OTP caps
+    await AuthService.assertOtpRequestAllowed(
       fullPhone,
       OTP_PURPOSES.LOGIN,
+      now,
     );
-
-    if (latestOtpRecord) {
-      const cooldownTime =
-        new Date(latestOtpRecord.createdAt).getTime() +
-        OTP_CONFIG.RESEND_COOLDOWN_SECONDS * 1000;
-      const currentTime = now.getTime();
-      if (cooldownTime > currentTime) {
-        const remainingSeconds = Math.ceil((cooldownTime - currentTime) / 1000);
-        const error = new Error(
-          `Please wait ${remainingSeconds} seconds before requesting a new OTP.`,
-        ) as AppError;
-        error.statusCode = 429;
-        error.code = "OTP_COOLDOWN_ACTIVE";
-        error.remainingSeconds = remainingSeconds;
-        throw error;
-      }
-    }
 
     // Generate 4-digit OTP
     const otpCode = generateOTP(OTP_CONFIG.LENGTH);
@@ -277,29 +290,12 @@ export class AuthService {
     const fullPhone = `${countryCode}${localPhone}`;
     const now = new Date();
 
-    // Fetch the most recent un-verified OTP for this number
-    const latestOtpRecord = await AuthRepository.findLatestActiveOtp(
+    // Enforce 30s cooldown plus hourly and daily per-phone OTP caps
+    await AuthService.assertOtpRequestAllowed(
       fullPhone,
       OTP_PURPOSES.LOGIN,
+      now,
     );
-
-    if (latestOtpRecord) {
-      const createdAtTime = new Date(latestOtpRecord.createdAt).getTime();
-      const elapsed = now.getTime() - createdAtTime;
-      const cooldownMs = OTP_CONFIG.RESEND_COOLDOWN_SECONDS * 1000;
-
-      // Enforce 30-second cooldown
-      if (elapsed < cooldownMs) {
-        const remainingSeconds = Math.ceil((cooldownMs - elapsed) / 1000);
-        const error = new Error(
-          `Please wait ${remainingSeconds} second(s) before requesting a new OTP.`,
-        ) as AppError;
-        error.statusCode = 429;
-        error.code = "OTP_COOLDOWN_ACTIVE";
-        error.remainingSeconds = remainingSeconds;
-        throw error;
-      }
-    }
 
     // Generate a fresh 4-digit OTP
     const otpCode = generateOTP(OTP_CONFIG.LENGTH);

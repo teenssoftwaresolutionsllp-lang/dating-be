@@ -135,6 +135,7 @@ export class MessageController {
       message: "Conversation retrieved successfully",
       data: {
         items: result.items,
+        matchId: result.matchId ?? null,
         isMatched: result.isMatched,
         messagesRemaining: result.messagesRemaining,
         isUnavailable: result.isUnavailable,

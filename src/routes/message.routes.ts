@@ -28,17 +28,20 @@ router.use(authenticate);
  *         application/json:
  *           schema:
  *             type: object
- *             required: [recipientId, content]
+ *             required: [receiverId, content]
  *             properties:
- *               recipientId:
+ *               receiverId:
  *                 type: string
- *                 example: "usr_abc123"
+ *                 format: uuid
+ *                 example: "00000000-0000-4000-8000-000000000001"
  *               content:
  *                 type: string
  *                 example: "Hey, how are you?"
- *               mediaUrl:
+ *               messageType:
  *                 type: string
- *                 description: Optional image or media URL
+ *                 enum: [text, image, audio]
+ *                 default: text
+ *                 example: "text"
  *     responses:
  *       200:
  *         description: Message sent

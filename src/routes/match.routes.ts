@@ -76,12 +76,13 @@ router.get("/people-categories", asyncHandler(MatchController.getPeopleCategorie
  *         application/json:
  *           schema:
  *             type: object
- *             required: [targetUserId, action]
+ *             required: [targetUserId, direction]
  *             properties:
  *               targetUserId:
  *                 type: string
- *                 example: "usr_abc123"
- *               action:
+ *                 format: uuid
+ *                 example: "00000000-0000-4000-8000-000000000001"
+ *               direction:
  *                 type: string
  *                 enum: [like, dislike, superlike]
  *                 example: "like"
@@ -218,6 +219,11 @@ router.get("/sent-likes", asyncHandler(MatchController.getSentLikes));
  *         description: Unauthorized
  */
 router.post("/block", asyncHandler(MatchController.blockUser));
+router.get("/blocked", asyncHandler(MatchController.getBlockedUsers));
+router.delete(
+  "/block/:targetUserId",
+  asyncHandler(MatchController.unblockUser),
+);
 
 /**
  * @swagger

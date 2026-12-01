@@ -2,6 +2,10 @@ import { Router } from "express";
 import AuthController from "../controllers/auth.controller";
 import { authenticate } from "../middleware/auth.middleware";
 import { asyncHandler } from "../middleware/error.middleware";
+import {
+  otpSendIpLimiter,
+  otpVerifyIpLimiter,
+} from "../middleware/rate-limit.middleware";
 import { validateBody } from "../middleware/validation.middleware";
 import {
   sendOtpSchema,
@@ -43,6 +47,7 @@ const router = Router();
  */
 router.post(
   "/send-otp",
+  otpSendIpLimiter,
   validateBody(sendOtpSchema),
   asyncHandler(AuthController.sendOtp),
 );
@@ -72,6 +77,7 @@ router.post(
  */
 router.post(
   "/resend-otp",
+  otpSendIpLimiter,
   validateBody(sendOtpSchema),
   asyncHandler(AuthController.resendOtp),
 );
@@ -118,6 +124,7 @@ router.post(
  */
 router.post(
   "/verify-otp",
+  otpVerifyIpLimiter,
   validateBody(verifyOtpSchema),
   asyncHandler(AuthController.verifyOtp),
 );

@@ -263,6 +263,7 @@ export class MessageService {
         page: currentPage,
         limit: pageLimit,
         totalPages: 0,
+        matchId: match?.id ?? null,
         isMatched: match?.status === "active",
         messagesRemaining:
           match?.status === "active"
@@ -344,6 +345,7 @@ export class MessageService {
       page: currentPage,
       limit: pageLimit,
       totalPages,
+      matchId: conversation.matchId,
       isMatched: conversation.matchStatus === "active",
       messagesRemaining:
         conversation.matchStatus === "active"
@@ -364,6 +366,7 @@ export class MessageService {
       .select({
         conversationId: conversationMembers.conversationId,
         updatedAt: conversations.updatedAt,
+        matchId: matches.id,
         matchStatus: matches.status,
       })
       .from(conversationMembers)
@@ -510,6 +513,7 @@ export class MessageService {
       return [
         {
           conversationId: membership.conversationId,
+          matchId: membership.matchId,
           partner: {
             id: partnerId,
             name: isUnavailable

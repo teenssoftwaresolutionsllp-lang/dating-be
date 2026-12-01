@@ -1,4 +1,4 @@
-import { and, desc, eq, isNull, lt, sql } from "drizzle-orm";
+import { and, count, desc, eq, gte, isNull, lt, sql } from "drizzle-orm";
 import { db } from "../db/index";
 import {
   otpVerifications,
@@ -36,6 +36,60 @@ class AuthRepository {
 
   async createOtp(values: NewOtpVerification): Promise<void> {
     await db.insert(otpVerifications).values(values);
+  }
+
+  async getOtpUsageStats(
+    identifier: string,
+    purpose: string,
+    now: Date,
+  ): Promise<{
+    latestCreatedAt: Date | null;
+    hourlyCount: number;
+    dailyCount: number;
+  }> {
+    const oneHourAgo = new Date(now.getTime() - 60 * 60 * 1000);
+    const oneDayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+
+    const [[latestOtp], [hourlyRow], [dailyRow]] = await Promise.all([
+      db
+        .select({ createdAt: otpVerifications.createdAt })
+        .from(otpVerifications)
+        .where(
+          and(
+            eq(otpVerifications.identifier, identifier),
+            eq(otpVerifications.purpose, purpose),
+            isNull(otpVerifications.verifiedAt),
+          ),
+        )
+        .orderBy(desc(otpVerifications.createdAt))
+        .limit(1),
+      db
+        .select({ total: count() })
+        .from(otpVerifications)
+        .where(
+          and(
+            eq(otpVerifications.identifier, identifier),
+            eq(otpVerifications.purpose, purpose),
+            gte(otpVerifications.createdAt, oneHourAgo),
+          ),
+        ),
+      db
+        .select({ total: count() })
+        .from(otpVerifications)
+        .where(
+          and(
+            eq(otpVerifications.identifier, identifier),
+            eq(otpVerifications.purpose, purpose),
+            gte(otpVerifications.createdAt, oneDayAgo),
+          ),
+        ),
+    ]);
+
+    return {
+      latestCreatedAt: latestOtp?.createdAt ?? null,
+      hourlyCount: Number(hourlyRow?.total ?? 0),
+      dailyCount: Number(dailyRow?.total ?? 0),
+    };
   }
 
   async incrementOtpAttempts(
@@ -204,14 +258,14 @@ class AuthRepository {
         .where(
           userId
             ? and(
-                eq(userDevices.deviceToken, cleanToken),
-                eq(userDevices.userId, userId),
-                isNull(userDevices.revokedAt),
-              )
+              eq(userDevices.deviceToken, cleanToken),
+              eq(userDevices.userId, userId),
+              isNull(userDevices.revokedAt),
+            )
             : and(
-                eq(userDevices.deviceToken, cleanToken),
-                isNull(userDevices.revokedAt),
-              ),
+              eq(userDevices.deviceToken, cleanToken),
+              isNull(userDevices.revokedAt),
+            ),
         );
       return;
     }

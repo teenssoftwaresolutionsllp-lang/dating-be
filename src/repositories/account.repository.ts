@@ -266,7 +266,10 @@ class AccountRepository {
     now: Date,
     preferredLanguage?: string,
   ): Promise<PhoneLoginResolution> {
-    const validLang = preferredLanguage === "te" ? "te" : "en";
+    const validLang =
+      preferredLanguage === "te" || preferredLanguage === "hi"
+        ? preferredLanguage
+        : "en";
     return db.transaction(async (transaction) => {
       const [existingUser] = await transaction
         .select()
@@ -308,6 +311,7 @@ class AccountRepository {
           .update(users)
           .set({
             phoneVerified: true,
+            preferredLanguage: validLang || existingUser.preferredLanguage,
             lastLoginAt: now,
             lastActiveAt: now,
             updatedAt: now,
@@ -325,6 +329,7 @@ class AccountRepository {
             deactivatedAt: null,
             deletionScheduledAt: null,
             phoneVerified: true,
+            preferredLanguage: validLang || existingUser.preferredLanguage,
             lastLoginAt: now,
             lastActiveAt: now,
             updatedAt: now,

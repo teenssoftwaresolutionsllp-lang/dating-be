@@ -1,4 +1,4 @@
-import { and, count, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { db } from "../db/index";
 import {
   datingPreferences,
@@ -46,7 +46,19 @@ class ProfileRepository {
     return db
       .select()
       .from(profilePhotos)
-      .where(eq(profilePhotos.userId, userId));
+      .where(and(eq(profilePhotos.userId, userId), isNull(profilePhotos.deletedAt)))
+      .orderBy(desc(profilePhotos.isPrimary), asc(profilePhotos.displayOrder), desc(profilePhotos.createdAt));
+  }
+
+  async demotePrimaryPhotos(userId: string): Promise<void> {
+    await db
+      .update(profilePhotos)
+      .set({
+        isPrimary: false,
+        displayOrder: sql`${profilePhotos.displayOrder} + 1`,
+        updatedAt: new Date(),
+      })
+      .where(and(eq(profilePhotos.userId, userId), isNull(profilePhotos.deletedAt)));
   }
 
   async findProfilePhotoById(
@@ -465,7 +477,8 @@ class ProfileRepository {
           createdAt: profilePhotos.createdAt,
         })
         .from(profilePhotos)
-        .where(eq(profilePhotos.userId, userId)),
+        .where(and(eq(profilePhotos.userId, userId), isNull(profilePhotos.deletedAt)))
+        .orderBy(desc(profilePhotos.isPrimary), asc(profilePhotos.displayOrder), desc(profilePhotos.createdAt)),
       db
         .select()
         .from(datingPreferences)

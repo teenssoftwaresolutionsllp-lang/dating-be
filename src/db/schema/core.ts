@@ -79,7 +79,7 @@ export const users = pgTable(
     ),
     check(
       "users_preferred_language_check",
-      sql`${table.preferredLanguage} IN ('en', 'te')`,
+      sql`${table.preferredLanguage} IN ('en', 'te', 'hi')`,
     ),
   ],
 );

@@ -116,14 +116,14 @@ class ProfileService {
     return undefined;
   }
 
-  async addPhotos(userId: string, files: Express.Multer.File[]) {
+  async addPhotos(userId: string, files: Express.Multer.File[], isPrimaryRequested: boolean = false) {
     // 1. Retrieve user's verified KYC selfie if available for face matching
     const selfieBuffer = await this.getKycSelfieBuffer(userId);
     const existingPhotos = await ProfileRepository.findPhotosByUserId(userId);
 
     // 2. Strict pre-upload validation: selfie matching strictly for primary photo (Slot 0)
     for (const [index, file] of files.entries()) {
-      const isPrimary = existingPhotos.length === 0 && index === 0;
+      const isPrimary = isPrimaryRequested ? (index === 0) : (existingPhotos.length === 0 && index === 0);
       const validation = validateProfilePhoto(
         file.buffer,
         file.originalname,
@@ -162,13 +162,17 @@ class ProfileService {
 
       const photos = [];
       for (const [index, asset] of uploadedAssets.entries()) {
+        const isPhotoPrimary = isPrimaryRequested ? (index === 0) : (existingPhotos.length === 0 && index === 0);
+        if (isPhotoPrimary) {
+          await ProfileRepository.demotePrimaryPhotos(userId);
+        }
         photos.push(
           await ProfileRepository.createProfilePhoto({
             userId,
             storageKey: asset.publicId,
             url: asset.url,
-            displayOrder: existingPhotos.length + index,
-            isPrimary: existingPhotos.length === 0 && index === 0,
+            displayOrder: isPhotoPrimary ? 0 : (existingPhotos.length + index),
+            isPrimary: isPhotoPrimary,
             verificationStatus: "pending",
             mimeType: asset.file.mimetype,
             fileSizeBytes: asset.file.size,

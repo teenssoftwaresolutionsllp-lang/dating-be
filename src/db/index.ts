@@ -14,6 +14,25 @@ export const db = drizzle(pool, {
   schema: { ...schema, ...relations },
 });
 
+export async function ensureDatabaseSchema(): Promise<void> {
+  try {
+    await pool.query(`
+      DO $$
+      BEGIN
+        IF EXISTS (
+          SELECT 1 FROM pg_constraint WHERE conname = 'users_preferred_language_check'
+        ) THEN
+          ALTER TABLE "users" DROP CONSTRAINT "users_preferred_language_check";
+        END IF;
+        ALTER TABLE "users" ADD CONSTRAINT "users_preferred_language_check" CHECK ("preferred_language" IN ('en', 'te', 'hi'));
+      END $$;
+    `);
+    console.log("Database schema: verified users_preferred_language_check allows ('en', 'te', 'hi').");
+  } catch (error) {
+    console.warn("Could not verify users_preferred_language_check constraint:", error);
+  }
+}
+
 export type DbClient = typeof db;
 export * from "./schema";
 export * from "./relations";

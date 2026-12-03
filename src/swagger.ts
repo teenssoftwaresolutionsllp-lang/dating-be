@@ -289,6 +289,19 @@ const swaggerDocument = {
         },
       },
     },
+    "/api/v1/account/abandon-onboarding": {
+      post: {
+        tags: ["Account"],
+        summary: "Permanently delete an incomplete onboarding account when exiting setup",
+        security: [{ bearerAuth: [] }],
+        responses: {
+          200: { description: "Incomplete onboarding account and data permanently deleted" },
+          401: { description: "Unauthorized" },
+          403: { description: "Onboarding already completed; use OTP account deletion instead" },
+          404: { description: "Account not found" },
+        },
+      },
+    },
 
     // ===================== PROFILE =====================
     "/api/v1/profile/onboarding/status": {

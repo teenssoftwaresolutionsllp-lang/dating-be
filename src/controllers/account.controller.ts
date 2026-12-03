@@ -71,6 +71,28 @@ export class AccountController {
       data: result,
     });
   }
+
+  static async abandonOnboarding(
+    req: Request,
+    res: Response,
+  ): Promise<Response> {
+    const userId = getUserId(req);
+    if (!userId) {
+      return ApiResponse.error(res, {
+        statusCode: 401,
+        message: "Authentication required",
+        code: "UNAUTHORIZED",
+      });
+    }
+
+    const result = await AccountService.abandonIncompleteOnboarding(userId);
+    SocketService.disconnectUser(userId);
+    return ApiResponse.success(res, {
+      statusCode: 200,
+      message: "Incomplete onboarding account and data permanently deleted",
+      data: result,
+    });
+  }
 }
 
 export default AccountController;

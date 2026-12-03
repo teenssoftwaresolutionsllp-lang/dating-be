@@ -1,5 +1,6 @@
 import { OTP_CONFIG, OTP_PURPOSES } from "../config/constants";
 import AccountRepository from "../repositories/account.repository";
+import ProfileRepository from "../repositories/profile.repository";
 import AuthService from "./auth.service";
 import {
   deleteStoredMedia,
@@ -7,7 +8,10 @@ import {
 } from "./cloudinary.service";
 import { generateOTP, sendSmsOTP } from "../utils/otp";
 import type { AppError } from "../types/index";
-import { getDeactivationDeadline } from "./account-lifecycle.rules";
+import {
+  canAbandonOnboarding,
+  getDeactivationDeadline,
+} from "./account-lifecycle.rules";
 
 const createError = (
   message: string,
@@ -158,9 +162,57 @@ class AccountService {
     }
 
     const pendingJobs = await AccountRepository.findPendingMediaCleanup(100);
+    const { mediaDeleted, mediaFailures } = await this.cleanupMediaJobs(
+      pendingJobs,
+    );
+
+    return { accountsDeleted, mediaDeleted, mediaFailures };
+  }
+
+  /**
+   * Immediately deletes an incomplete onboarding account (before onboarding
+   * completes) without requiring a second deletion OTP, while preserving
+   * LOGIN OTP spam quotas for the phone number.
+   */
+  async abandonIncompleteOnboarding(userId: string) {
+    const status = await ProfileRepository.findOnboardingStatus(userId);
+    if (!status) {
+      throw createError("Account not found", 404, "ACCOUNT_NOT_FOUND");
+    }
+    if (!canAbandonOnboarding(status.onboardingStep)) {
+      throw createError(
+        "Completed accounts must use the standard account deletion flow",
+        403,
+        "ONBOARDING_ALREADY_COMPLETED",
+      );
+    }
+
+    const result = await AccountRepository.abandonIncompleteUser(userId);
+    if (!result.ok) {
+      throw createError("Account not found", 404, result.code);
+    }
+
+    const jobs = await AccountRepository.findPendingMediaCleanupByIds(
+      result.cleanupJobIds,
+    );
+    await this.cleanupMediaJobs(jobs);
+    const pendingMediaCount = await AccountRepository.countPendingMediaCleanup(
+      result.cleanupJobIds,
+    );
+
+    return {
+      deleted: true,
+      mediaCleanupPending: pendingMediaCount > 0,
+      pendingMediaCount,
+    };
+  }
+
+  private async cleanupMediaJobs(
+    jobs: Awaited<ReturnType<typeof AccountRepository.findPendingMediaCleanup>>,
+  ): Promise<{ mediaDeleted: number; mediaFailures: number }> {
     let mediaDeleted = 0;
     let mediaFailures = 0;
-    for (const job of pendingJobs) {
+    for (const job of jobs) {
       try {
         await deleteStoredMedia({
           provider: job.provider as StoredMediaProvider,
@@ -181,8 +233,7 @@ class AccountService {
         });
       }
     }
-
-    return { accountsDeleted, mediaDeleted, mediaFailures };
+    return { mediaDeleted, mediaFailures };
   }
 }
 

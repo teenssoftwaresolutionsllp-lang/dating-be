@@ -92,4 +92,25 @@ router.post(
   asyncHandler(AccountController.confirmDeletion),
 );
 
+/**
+ * @swagger
+ * /api/v1/account/abandon-onboarding:
+ *   post:
+ *     summary: Permanently delete an incomplete onboarding account when leaving setup
+ *     tags: [Account]
+ *     security:
+ *       - bearerAuth: []
+ *     responses:
+ *       200:
+ *         description: Incomplete onboarding account permanently deleted
+ *       401:
+ *         description: Unauthorized
+ *       403:
+ *         description: Completed accounts must use the OTP deletion flow
+ */
+router.post(
+  "/abandon-onboarding",
+  asyncHandler(AccountController.abandonOnboarding),
+);
+
 export default router;

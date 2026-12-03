@@ -167,6 +167,7 @@ const enqueueUserMedia = async (
 const deleteUserInTransaction = async (
   transaction: Transaction,
   userId: string,
+  options: { preserveLoginOtpQuota?: boolean } = {},
 ): Promise<string[]> => {
   const [account] = await transaction
     .select({ phone: users.phone })
@@ -182,16 +183,48 @@ const deleteUserInTransaction = async (
   await transaction
     .delete(userLoginEvents)
     .where(eq(userLoginEvents.userId, userId));
-  await transaction
-    .delete(otpVerifications)
-    .where(
-      account?.phone
-        ? or(
+
+  if (options.preserveLoginOtpQuota) {
+    // Preserve LOGIN OTP history for Option A hourly/daily spam quotas while
+    // detaching the deleted user foreign key so cascading user deletion keeps the quota rows.
+    const now = new Date();
+    const phoneOrUserMatch = account?.phone
+      ? or(
+        eq(otpVerifications.userId, userId),
+        eq(otpVerifications.identifier, account.phone),
+      )
+      : eq(otpVerifications.userId, userId);
+
+    await transaction
+      .update(otpVerifications)
+      .set({ userId: null })
+      .where(and(phoneOrUserMatch, eq(otpVerifications.purpose, "LOGIN")));
+    await transaction
+      .update(otpVerifications)
+      .set({ verifiedAt: now })
+      .where(
+        and(
+          phoneOrUserMatch,
+          eq(otpVerifications.purpose, "LOGIN"),
+          isNull(otpVerifications.verifiedAt),
+        ),
+      );
+    await transaction
+      .delete(otpVerifications)
+      .where(and(phoneOrUserMatch, sql`${otpVerifications.purpose} <> 'LOGIN'`));
+  } else {
+    await transaction
+      .delete(otpVerifications)
+      .where(
+        account?.phone
+          ? or(
             eq(otpVerifications.userId, userId),
             eq(otpVerifications.identifier, account.phone),
           )
-        : eq(otpVerifications.userId, userId),
-    );
+          : eq(otpVerifications.userId, userId),
+      );
+  }
+
   await transaction
     .delete(userDevices)
     .where(eq(userDevices.userId, userId));
@@ -207,25 +240,25 @@ export type PhoneLoginResolution = {
 export type DeletionOtpResult =
   | { ok: true; cleanupJobIds: string[] }
   | {
-      ok: false;
-      code:
-        | "ACCOUNT_NOT_FOUND"
-        | "ACCOUNT_INACTIVE"
-        | "OTP_NOT_FOUND"
-        | "OTP_EXPIRED"
-        | "OTP_MAX_ATTEMPTS_EXCEEDED"
-        | "INVALID_OTP";
-      remainingAttempts?: number;
-    };
+    ok: false;
+    code:
+    | "ACCOUNT_NOT_FOUND"
+    | "ACCOUNT_INACTIVE"
+    | "OTP_NOT_FOUND"
+    | "OTP_EXPIRED"
+    | "OTP_MAX_ATTEMPTS_EXCEEDED"
+    | "INVALID_OTP";
+    remainingAttempts?: number;
+  };
 
 export type RequestDeletionOtpResult =
   | { ok: true; phone: string }
   | {
-      ok: false;
-      code: "ACCOUNT_NOT_FOUND" | OtpQuotaCode;
-      message?: string;
-      remainingSeconds?: number;
-    };
+    ok: false;
+    code: "ACCOUNT_NOT_FOUND" | OtpQuotaCode;
+    message?: string;
+    remainingSeconds?: number;
+  };
 
 class AccountRepository {
   async findUserById(userId: string): Promise<User | undefined> {
@@ -616,6 +649,36 @@ class AccountRepository {
       .from(accountDeletionMedia)
       .orderBy(accountDeletionMedia.createdAt)
       .limit(limit);
+  }
+
+  async findPendingMediaCleanupByIds(jobIds: string[]) {
+    if (jobIds.length === 0) return [];
+    return db
+      .select()
+      .from(accountDeletionMedia)
+      .where(inArray(accountDeletionMedia.id, jobIds));
+  }
+
+  async abandonIncompleteUser(
+    userId: string,
+  ): Promise<
+    | { ok: true; cleanupJobIds: string[] }
+    | { ok: false; code: "ACCOUNT_NOT_FOUND" }
+  > {
+    return db.transaction(async (transaction) => {
+      const [user] = await transaction
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.id, userId))
+        .for("update");
+
+      if (!user) return { ok: false, code: "ACCOUNT_NOT_FOUND" };
+
+      const cleanupJobIds = await deleteUserInTransaction(transaction, userId, {
+        preserveLoginOtpQuota: true,
+      });
+      return { ok: true, cleanupJobIds };
+    });
   }
 
   async deleteMediaCleanupJob(jobId: string): Promise<void> {

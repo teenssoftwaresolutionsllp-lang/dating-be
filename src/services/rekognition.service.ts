@@ -48,15 +48,94 @@ export interface ScreenSpoofDetectionResult {
   detectedLabels?: string[];
 }
 
+export interface SelfieAnalysisResult {
+  valid: boolean;
+  error?: string;
+  code?: string;
+}
+
+export interface DocumentAnalysisResult {
+  valid: boolean;
+  detectedType?: DocumentTextCheckResult["detectedType"];
+  error?: string;
+  code?: string;
+}
+
+const AI_KEYWORDS = [
+  "midjourney",
+  "dall-e",
+  "dalle",
+  "stable diffusion",
+  "stablediffusion",
+  "comfyui",
+  "automatic1111",
+  "novelai",
+  "leonardo.ai",
+  "leonardo ai",
+  "bing image creator",
+  "adobe firefly",
+  "c2pa.actions.c2pa.created.generative",
+  "c2pa",
+  "flux.1",
+  "black forest labs",
+  "civitai",
+  "faceapp",
+  "negative prompt:",
+];
+
+const SYNTHETIC_LABELS = new Set([
+  "digital art",
+  "illustration",
+  "drawing",
+  "cartoon",
+  "anime",
+  "cgi",
+  "animation",
+  "animated",
+  "graphic novel",
+  "artificial intelligence",
+  "avatar",
+  "sketch",
+  "clip art",
+  "painting",
+]);
+
+const SCREEN_LABELS = new Set([
+  "screen",
+  "monitor",
+  "computer monitor",
+  "display",
+  "digital display",
+  "cell phone",
+  "mobile phone",
+  "smartphone",
+  "phone",
+  "tablet computer",
+  "laptop",
+  "computer",
+  "electronics",
+  "television",
+  "tv",
+  "picture frame",
+]);
+
 export class RekognitionService {
+  private static cachedClient: RekognitionClient | null = null;
+  private static cachedConfigKey = "";
+
   private static get client(): RekognitionClient {
-    return new RekognitionClient({
-      region: process.env.AWS_REGION?.trim() || "ap-south-1",
-      credentials: {
-        accessKeyId: process.env.AWS_ACCESS_KEY_ID?.trim() || "",
-        secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY?.trim() || "",
-      },
-    });
+    const region = process.env.AWS_REGION?.trim() || "ap-south-1";
+    const accessKeyId = process.env.AWS_ACCESS_KEY_ID?.trim() || "";
+    const secretAccessKey = process.env.AWS_SECRET_ACCESS_KEY?.trim() || "";
+    const configKey = `${region}:${accessKeyId}:${secretAccessKey}`;
+    if (!this.cachedClient || this.cachedConfigKey !== configKey) {
+      this.cachedClient = new RekognitionClient({
+        region,
+        credentials: { accessKeyId, secretAccessKey },
+      });
+      this.cachedConfigKey = configKey;
+    }
+    return this.cachedClient;
   }
 
   private static get threshold(): number {
@@ -69,6 +148,587 @@ export class RekognitionService {
       process.env.AWS_ACCESS_KEY_ID?.trim() &&
       process.env.AWS_SECRET_ACCESS_KEY?.trim(),
     );
+  }
+
+  private static hasAiMetadataKeyword(imageBuffer: Buffer): boolean {
+    try {
+      const headerLength = Math.min(imageBuffer.length, 64 * 1024);
+      const footerLength = Math.min(imageBuffer.length, 64 * 1024);
+      const head = imageBuffer.toString("binary", 0, headerLength).toLowerCase();
+      const tail = imageBuffer
+        .toString("binary", Math.max(0, imageBuffer.length - footerLength))
+        .toLowerCase();
+      const combined = `${head} ${tail}`;
+      for (const kw of AI_KEYWORDS) {
+        if (combined.includes(kw)) {
+          console.warn(
+            `⚠️ [AI Detection] Found generator keyword in metadata: "${kw}"`,
+          );
+          return true;
+        }
+      }
+    } catch {
+      // Ignore metadata decode errors
+    }
+    return false;
+  }
+
+  private static hasSyntheticLabel(
+    labels: Array<{ Name?: string; Confidence?: number }>,
+  ): boolean {
+    for (const label of labels) {
+      const name = (label.Name || "").toLowerCase();
+      const conf = label.Confidence || 0;
+      if (SYNTHETIC_LABELS.has(name) && conf >= 75) {
+        console.warn(
+          `⚠️ [AI Detection] AWS flagged synthetic/non-photographic label: "${label.Name}" (${conf.toFixed(1)}%)`,
+        );
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static evaluateDocumentText(
+    textLines: string,
+    expectedType: string,
+  ): DocumentTextCheckResult {
+    // 1. Aadhaar Card markers
+    const isAadhaar =
+      textLines.includes("aadhaar") ||
+      textLines.includes("aadhar") ||
+      textLines.includes("unique identification") ||
+      textLines.includes("uidai") ||
+      textLines.includes("मेरा आधार") ||
+      textLines.includes("enrolment no") ||
+      textLines.includes("enrollment no") ||
+      (/\b\d{4}\s\d{4}\s\d{4}\b/.test(textLines) &&
+        (textLines.includes("government") ||
+          textLines.includes("govt") ||
+          textLines.includes("india") ||
+          textLines.includes("dob") ||
+          textLines.includes("male") ||
+          textLines.includes("female")));
+
+    // 2. PAN Card markers
+    const isPan =
+      textLines.includes("income tax") ||
+      textLines.includes("permanent account") ||
+      textLines.includes("pan number") ||
+      /\b[a-z]{5}\d{4}[a-z]\b/i.test(textLines) ||
+      (textLines.includes("govt. of india") &&
+        textLines.includes("father's name"));
+
+    // 3. Passport markers
+    const isPassport =
+      textLines.includes("passport") ||
+      textLines.includes("passeport") ||
+      textLines.includes("republic of india") ||
+      (textLines.includes("country code") &&
+        textLines.includes("nationality")) ||
+      /p<ind/i.test(textLines) ||
+      /p<[a-z]{3}/i.test(textLines) ||
+      textLines.includes("<<<<<");
+
+    // 4. Driving License markers
+    const isDrivingLicense =
+      textLines.includes("driving licence") ||
+      textLines.includes("driving license") ||
+      textLines.includes("motor vehicles act") ||
+      textLines.includes("transport department") ||
+      textLines.includes("licencing authority") ||
+      textLines.includes("licensing authority") ||
+      textLines.includes("authorisation to drive") ||
+      textLines.includes("driving permit") ||
+      /\bdl\s*no\b/i.test(textLines) ||
+      /\bd\.l\.\s*no\b/i.test(textLines);
+
+    // 5. Unsupported Government ID markers
+    const isVoterId =
+      textLines.includes("election commission") ||
+      textLines.includes("elector photo identity") ||
+      textLines.includes("voter") ||
+      textLines.includes("निर्वाचन आयोग") ||
+      /\bepic\s*no\b/i.test(textLines) ||
+      /\bepic\b/i.test(textLines);
+
+    const isRationCard =
+      textLines.includes("ration card") ||
+      textLines.includes("खाद्य एवं रसद") ||
+      textLines.includes("food & civil supplies") ||
+      textLines.includes("consumer affairs, food");
+
+    const isStudentOrWorkId =
+      textLines.includes("student id") ||
+      textLines.includes("student identity") ||
+      textLines.includes("hall ticket") ||
+      textLines.includes("college id") ||
+      textLines.includes("employee id") ||
+      textLines.includes("staff id");
+
+    const isVehicleRc =
+      textLines.includes("registration certificate") ||
+      textLines.includes("chassis no") ||
+      textLines.includes("engine no");
+
+    const normExpected = expectedType.toLowerCase().trim();
+    let expectedCategory:
+      | "AADHAAR"
+      | "PAN"
+      | "PASSPORT"
+      | "DRIVING_LICENSE"
+      | "UNKNOWN" = "UNKNOWN";
+    let expectedLabel = expectedType;
+
+    if (normExpected.includes("aadhaar") || normExpected.includes("aadhar")) {
+      expectedCategory = "AADHAAR";
+      expectedLabel = "Aadhaar Card";
+    } else if (normExpected.includes("pan")) {
+      expectedCategory = "PAN";
+      expectedLabel = "PAN Card";
+    } else if (normExpected.includes("passport")) {
+      expectedCategory = "PASSPORT";
+      expectedLabel = "Passport";
+    } else if (
+      normExpected.includes("driving") ||
+      normExpected.includes("licen") ||
+      normExpected === "dl"
+    ) {
+      expectedCategory = "DRIVING_LICENSE";
+      expectedLabel = "Driving License";
+    }
+
+    if (isVoterId) {
+      return {
+        isValidDocument: false,
+        detectedType: "VOTER_ID",
+        error: `Unsupported Document: Voter ID is not supported. Please upload your selected Government ID (${expectedLabel}). Only Aadhaar Card, PAN Card, Passport, or Driving License are accepted.`,
+      };
+    }
+
+    if (isRationCard) {
+      return {
+        isValidDocument: false,
+        detectedType: "RATION_CARD",
+        error: `Unsupported Document: Ration Card is not supported. Please upload your selected Government ID (${expectedLabel}). Only Aadhaar Card, PAN Card, Passport, or Driving License are accepted.`,
+      };
+    }
+
+    if (isStudentOrWorkId) {
+      return {
+        isValidDocument: false,
+        detectedType: "STUDENT_ID",
+        error: `Unsupported Document: Student/Employee ID is not supported. Please upload your selected Government ID (${expectedLabel}). Only Aadhaar Card, PAN Card, Passport, or Driving License are accepted.`,
+      };
+    }
+
+    if (isVehicleRc) {
+      return {
+        isValidDocument: false,
+        detectedType: "UNSUPPORTED",
+        error: `Unsupported Document: Vehicle Registration Certificate (RC) is not supported. Please upload your selected Government ID (${expectedLabel}). Only Aadhaar Card, PAN Card, Passport, or Driving License are accepted.`,
+      };
+    }
+
+    let detectedCategory:
+      | "AADHAAR"
+      | "PAN"
+      | "PASSPORT"
+      | "DRIVING_LICENSE"
+      | null = null;
+    let detectedLabel = "";
+
+    if (isAadhaar) {
+      detectedCategory = "AADHAAR";
+      detectedLabel = "Aadhaar Card";
+    } else if (isPan) {
+      detectedCategory = "PAN";
+      detectedLabel = "PAN Card";
+    } else if (isPassport) {
+      detectedCategory = "PASSPORT";
+      detectedLabel = "Passport";
+    } else if (isDrivingLicense) {
+      detectedCategory = "DRIVING_LICENSE";
+      detectedLabel = "Driving License";
+    }
+
+    if (
+      detectedCategory &&
+      expectedCategory !== "UNKNOWN" &&
+      detectedCategory !== expectedCategory
+    ) {
+      return {
+        isValidDocument: false,
+        detectedType: detectedCategory,
+        error: `Document Mismatch: You selected ${expectedLabel}, but uploaded a ${detectedLabel} photo. Please upload your selected Government ID (${expectedLabel}).`,
+      };
+    }
+
+    if (expectedCategory === "AADHAAR" && !isAadhaar) {
+      return {
+        isValidDocument: false,
+        detectedType: "UNKNOWN",
+        error:
+          "Please upload your selected Government ID (Aadhaar Card). Only Aadhaar Card, PAN Card, Passport, or Driving License are supported.",
+      };
+    }
+
+    if (expectedCategory === "PAN" && !isPan) {
+      return {
+        isValidDocument: false,
+        detectedType: "UNKNOWN",
+        error:
+          "Please upload your selected Government ID (PAN Card). Only Aadhaar Card, PAN Card, Passport, or Driving License are supported.",
+      };
+    }
+
+    if (expectedCategory === "PASSPORT" && !isPassport) {
+      return {
+        isValidDocument: false,
+        detectedType: "UNKNOWN",
+        error:
+          "Please upload your selected Government ID (Passport). Only Aadhaar Card, PAN Card, Passport, or Driving License are supported.",
+      };
+    }
+
+    if (expectedCategory === "DRIVING_LICENSE" && !isDrivingLicense) {
+      return {
+        isValidDocument: false,
+        detectedType: "UNKNOWN",
+        error:
+          "Please upload your selected Government ID (Driving License). Only Aadhaar Card, PAN Card, Passport, or Driving License are supported.",
+      };
+    }
+
+    if (!detectedCategory && textLines.length < 10) {
+      return {
+        isValidDocument: false,
+        detectedType: "UNKNOWN",
+        error: `Unable to read document details. Please upload a clear, legible photo of your selected Government ID (${expectedLabel}).`,
+      };
+    }
+
+    return {
+      isValidDocument: true,
+      detectedType: detectedCategory || "UNKNOWN",
+    };
+  }
+
+  private static extractGenderFromDocumentText(
+    textLines: string,
+  ): "Male" | "Female" | null {
+    if (
+      textLines.includes("female") ||
+      textLines.includes("महिला") ||
+      textLines.includes("sex: f") ||
+      textLines.includes("sex : f") ||
+      textLines.includes("gender: f") ||
+      /\bsex\s+f\b/i.test(textLines)
+    ) {
+      return "Female";
+    }
+    if (
+      textLines.includes("male") ||
+      textLines.includes("पुरुष") ||
+      textLines.includes("sex: m") ||
+      textLines.includes("sex : m") ||
+      textLines.includes("gender: m") ||
+      /\bsex\s+m\b/i.test(textLines)
+    ) {
+      return "Male";
+    }
+    return null;
+  }
+
+  /**
+   * Single-pass parallel selfie verification: checks metadata, AI labels,
+   * screen spoofing, single live face quality, and optional gender match
+   * using at most 1 DetectLabels + 1 DetectFaces call in parallel.
+   */
+  public static async analyzeSelfie(
+    selfieBuffer: Buffer,
+    expectedGender?: string,
+  ): Promise<SelfieAnalysisResult> {
+    if (this.hasAiMetadataKeyword(selfieBuffer)) {
+      return {
+        valid: false,
+        code: "AI_GENERATED_IMAGE_NOT_SUPPORTED",
+        error:
+          "AI-generated or synthetic images are not supported. Please take a live camera selfie.",
+      };
+    }
+
+    if (!this.isConfigured()) {
+      return { valid: true };
+    }
+
+    try {
+      const [labelsRes, facesRes] = await Promise.all([
+        this.client.send(
+          new DetectLabelsCommand({
+            Image: { Bytes: selfieBuffer },
+            MaxLabels: 30,
+            MinConfidence: 65,
+          }),
+        ),
+        this.client.send(
+          new DetectFacesCommand({
+            Image: { Bytes: selfieBuffer },
+            Attributes: ["ALL"],
+          }),
+        ),
+      ]);
+
+      const labels = labelsRes.Labels || [];
+      if (this.hasSyntheticLabel(labels)) {
+        return {
+          valid: false,
+          code: "AI_GENERATED_IMAGE_NOT_SUPPORTED",
+          error:
+            "AI-generated or synthetic images are not supported. Please take a live camera selfie.",
+        };
+      }
+
+      const flaggedLabels: string[] = [];
+      for (const label of labels) {
+        const name = (label.Name || "").toLowerCase().trim();
+        const conf = label.Confidence || 0;
+        if (SCREEN_LABELS.has(name) && conf >= 65) {
+          flaggedLabels.push(`${label.Name} (${conf.toFixed(1)}%)`);
+        }
+      }
+
+      if (flaggedLabels.length > 0) {
+        console.warn(
+          `⚠️ [Anti-Spoof] Screen/device labels detected in selfie: ${flaggedLabels.join(", ")}`,
+        );
+        return {
+          valid: false,
+          code: "SCREEN_SPOOF_DETECTED",
+          error:
+            "Screen or secondary device detected. Please take a live selfie of your real face directly with the front camera.",
+        };
+      }
+
+      const faces = facesRes.FaceDetails || [];
+      if (faces.length === 0) {
+        return {
+          valid: false,
+          code: "NO_FACE_DETECTED",
+          error:
+            "No clear human face detected. Please position your face inside the oval frame in good lighting.",
+        };
+      }
+
+      if (faces.length > 1) {
+        return {
+          valid: false,
+          code: "MULTIPLE_FACES_DETECTED",
+          error:
+            "Multiple faces detected. Please ensure only your face is inside the oval frame.",
+        };
+      }
+
+      const face = faces[0];
+      const box = face.BoundingBox;
+      if (box && ((box.Width ?? 0) < 0.15 || (box.Height ?? 0) < 0.15)) {
+        return {
+          valid: false,
+          code: "FACE_TOO_SMALL",
+          error:
+            "Your face is too far away. Please move closer so your face fills the oval frame.",
+        };
+      }
+
+      if (face.Sunglasses?.Value && (face.Sunglasses.Confidence || 0) >= 85) {
+        return {
+          valid: false,
+          code: "SUNGLASSES_DETECTED",
+          error:
+            "Please remove sunglasses or tinted eyewear and take a clear live selfie.",
+        };
+      }
+
+      const brightness = face.Quality?.Brightness;
+      const sharpness = face.Quality?.Sharpness;
+      if (
+        (typeof brightness === "number" && brightness < 15) ||
+        (typeof sharpness === "number" && sharpness < 15)
+      ) {
+        return {
+          valid: false,
+          code: "POOR_SELFIE_QUALITY",
+          error:
+            "Selfie is too dark or blurry. Please face a light source and keep steady inside the oval.",
+        };
+      }
+
+      if (typeof brightness === "number" && brightness > 98) {
+        return {
+          valid: false,
+          code: "SCREEN_GLARE_DETECTED",
+          error:
+            "Excessive screen glare or overexposure detected. Please take a clear live selfie of your real face.",
+        };
+      }
+
+      const normExpected = expectedGender?.toLowerCase().trim();
+      if (normExpected === "female" || normExpected === "male") {
+        const expectedLabel = normExpected === "female" ? "Female" : "Male";
+        if (
+          face.Gender?.Value &&
+          (face.Gender.Confidence || 0) >= 85 &&
+          face.Gender.Value.toLowerCase() !== normExpected
+        ) {
+          return {
+            valid: false,
+            code: "GENDER_MISMATCH",
+            error: `Gender Mismatch: You selected ${expectedLabel} in your profile, but uploaded a ${face.Gender.Value} selfie. Please ensure your documents and selfie match your profile details.`,
+          };
+        }
+      }
+
+      return { valid: true };
+    } catch (err: any) {
+      console.warn(
+        "⚠️ [AWS Rekognition] Selfie analysis warning:",
+        err?.message || err,
+      );
+      return { valid: true };
+    }
+  }
+
+  /**
+   * Single-pass parallel document verification: checks metadata, AI labels,
+   * document type OCR, and optional document gender match using at most
+   * 1 DetectLabels + 1 DetectText call in parallel.
+   */
+  public static async analyzeDocument(
+    documentBuffer: Buffer,
+    expectedType: string,
+    expectedGender?: string,
+  ): Promise<DocumentAnalysisResult> {
+    if (this.hasAiMetadataKeyword(documentBuffer)) {
+      return {
+        valid: false,
+        code: "AI_GENERATED_IMAGE_NOT_SUPPORTED",
+        error:
+          "AI-generated or synthetic images are not supported. Please upload a real, genuine photo of your Government ID.",
+      };
+    }
+
+    if (!this.isConfigured()) {
+      return { valid: true, detectedType: "UNKNOWN" };
+    }
+
+    try {
+      const [labelsRes, textRes] = await Promise.all([
+        this.client
+          .send(
+            new DetectLabelsCommand({
+              Image: { Bytes: documentBuffer },
+              MaxLabels: 20,
+              MinConfidence: 75,
+            }),
+          )
+          .catch(() => ({ Labels: [] })),
+        this.client.send(
+          new DetectTextCommand({
+            Image: { Bytes: documentBuffer },
+          }),
+        ),
+      ]);
+
+      if (this.hasSyntheticLabel(labelsRes.Labels || [])) {
+        return {
+          valid: false,
+          code: "AI_GENERATED_IMAGE_NOT_SUPPORTED",
+          error:
+            "AI-generated or synthetic images are not supported. Please upload a real, genuine photo of your Government ID.",
+        };
+      }
+
+      const textLines = (textRes.TextDetections || [])
+        .map((t) => (t.DetectedText || "").toLowerCase())
+        .join(" ");
+
+      const docCheck = this.evaluateDocumentText(textLines, expectedType);
+      if (!docCheck.isValidDocument) {
+        return {
+          valid: false,
+          detectedType: docCheck.detectedType,
+          code: "DOCUMENT_TYPE_MISMATCH",
+          error: docCheck.error,
+        };
+      }
+
+      const normExpected = expectedGender?.toLowerCase().trim();
+      if (normExpected === "female" || normExpected === "male") {
+        const expectedLabel = normExpected === "female" ? "Female" : "Male";
+        const docGender = this.extractGenderFromDocumentText(textLines);
+        if (docGender && docGender.toLowerCase() !== normExpected) {
+          return {
+            valid: false,
+            detectedType: docCheck.detectedType,
+            code: "GENDER_MISMATCH",
+            error: `Gender Mismatch: You selected ${expectedLabel} in your profile, but uploaded a ${docGender} Government ID. Please ensure your documents match your profile details.`,
+          };
+        }
+      }
+
+      return { valid: true, detectedType: docCheck.detectedType };
+    } catch (err: any) {
+      console.warn(
+        "⚠️ [AWS Rekognition] Document analysis error:",
+        err?.message || err,
+      );
+      return { valid: true, detectedType: "UNKNOWN" };
+    }
+  }
+
+  /**
+   * Fallback solo-face guard used for Main Profile Photo when no reference
+   * KYC selfie is available. Rejects missing faces and group photos (> 1 face).
+   */
+  public static async detectSingleFace(
+    imageBuffer: Buffer,
+  ): Promise<{ valid: boolean; code?: string; error?: string }> {
+    if (!this.isConfigured()) {
+      return { valid: true };
+    }
+
+    try {
+      const response = await this.client.send(
+        new DetectFacesCommand({
+          Image: { Bytes: imageBuffer },
+          Attributes: ["DEFAULT"],
+        }),
+      );
+      const faceCount = response.FaceDetails?.length ?? 0;
+      if (faceCount === 0) {
+        return {
+          valid: false,
+          code: "NO_FACE_DETECTED",
+          error:
+            "No clear face detected. Your main profile photo must be a clear solo photo of yourself.",
+        };
+      }
+      if (faceCount > 1) {
+        return {
+          valid: false,
+          code: "GROUP_PHOTO_NOT_ALLOWED",
+          error:
+            "Group photo detected: Your main profile photo must show only you (a clear solo photo), without other people. You can add group photos in the gallery slots.",
+        };
+      }
+      return { valid: true };
+    } catch (err: any) {
+      console.warn(
+        "⚠️ [AWS Rekognition] Single face check warning:",
+        err?.message || err,
+      );
+      return { valid: true };
+    }
   }
 
   /**
@@ -619,37 +1279,22 @@ export class RekognitionService {
 
       const response = await this.client.send(command);
 
-      // 1. Check if AWS found matching faces
-      const match = response.FaceMatches?.[0];
-      if (match && match.Similarity && match.Similarity >= minSimilarity) {
-        const score = Math.round(match.Similarity * 10) / 10;
-
-        console.log(
-          `✅ [AWS Rekognition] Biometric Face Match Verified! Similarity: ${score}% (Threshold: ${minSimilarity}%, Context: ${context})`,
-        );
-        return {
-          isMatch: true,
-          similarity: score,
-          provider: "aws_rekognition",
-        };
-      }
-
-      // 2. Different faces detected
-      console.warn(
-        `⚠️ [AWS Rekognition] Faces do not match! Matches count: ${response.FaceMatches?.length || 0}, Unmatched: ${response.UnmatchedFaces?.length || 0}, Context: ${context}`,
+      const outcome = evaluateCompareFacesOutcome(
+        response.FaceMatches || [],
+        response.UnmatchedFaces || [],
+        minSimilarity,
+        context,
       );
-
-      const mismatchError =
-        context === "main_profile"
-          ? "Main profile photo does not match your verified selfie. Please upload a clear photo of yourself."
-          : "Biometric Mismatch: The live selfie does not match the photo on your Government ID. Please upload your own documents.";
-
-      return {
-        isMatch: false,
-        similarity: 0,
-        provider: "aws_rekognition",
-        error: mismatchError,
-      };
+      if (outcome.isMatch) {
+        console.log(
+          `✅ [AWS Rekognition] Biometric Face Match Verified! Similarity: ${outcome.similarity}% (Threshold: ${minSimilarity}%, Context: ${context})`,
+        );
+      } else {
+        console.warn(
+          `⚠️ [AWS Rekognition] Rejected (${context}): ${outcome.error}`,
+        );
+      }
+      return outcome;
     } catch (err: any) {
       console.error("❌ [AWS Rekognition] Face Match Error:", err);
       if (err.name === "InvalidParameterException") {
@@ -783,6 +1428,45 @@ export class RekognitionService {
       return { isMatch: true };
     }
   }
+}
+
+export function evaluateCompareFacesOutcome(
+  matches: Array<{ Similarity?: number }>,
+  unmatched: Array<unknown>,
+  minSimilarity: number,
+  context: "kyc" | "main_profile",
+): FaceComparisonResult {
+  const totalFaces = matches.length + unmatched.length;
+
+  // Main profile photo must strictly be a solo photo (reject group photos even if the user is in them)
+  if (context === "main_profile" && totalFaces > 1) {
+    return {
+      isMatch: false,
+      similarity: 0,
+      provider: "aws_rekognition",
+      error:
+        "Group photo detected: Your main profile photo must show only you (a clear solo photo), without other people. You can add group photos in the gallery slots.",
+    };
+  }
+
+  const match = matches[0];
+  if (match && match.Similarity && match.Similarity >= minSimilarity) {
+    return {
+      isMatch: true,
+      similarity: Math.round(match.Similarity * 10) / 10,
+      provider: "aws_rekognition",
+    };
+  }
+
+  return {
+    isMatch: false,
+    similarity: 0,
+    provider: "aws_rekognition",
+    error:
+      context === "main_profile"
+        ? "Main profile photo does not match your verified selfie. Please upload a clear photo of yourself."
+        : "Biometric Mismatch: The live selfie does not match the photo on your Government ID. Please upload your own documents.",
+  };
 }
 
 export default RekognitionService;

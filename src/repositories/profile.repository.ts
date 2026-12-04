@@ -473,6 +473,7 @@ class ProfileRepository {
     if (!profile) {
       return {
         profile: null,
+        location: null,
         languages: [],
         interests: [],
         education: null,
@@ -483,6 +484,7 @@ class ProfileRepository {
     }
 
     const [
+      profileLocation,
       selectedLanguages,
       selectedInterests,
       educationRecord,
@@ -490,6 +492,19 @@ class ProfileRepository {
       photos,
       preferences,
     ] = await Promise.all([
+      profile.locationId
+        ? db
+            .select({
+              id: locations.id,
+              name: locations.name,
+              city: locations.city,
+              state: locations.state,
+              country: locations.country,
+            })
+            .from(locations)
+            .where(eq(locations.id, profile.locationId))
+            .then(([record]) => record ?? null)
+        : Promise.resolve(null),
       db
         .select({ id: languages.id, name: languages.name })
         .from(profileLanguages)
@@ -556,6 +571,7 @@ class ProfileRepository {
 
     return {
       profile,
+      location: profileLocation,
       languages: selectedLanguages,
       interests: selectedInterests,
       education: educationRecord ?? null,

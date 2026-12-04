@@ -15,7 +15,10 @@ import {
   validateSelfiePhoto,
   validateProfilePhoto,
 } from "../utils/image-validator";
-import { RekognitionService } from "./rekognition.service";
+import {
+  RekognitionService,
+  type SelfieAnalysisResult,
+} from "./rekognition.service";
 
 export const ONBOARDING_STEPS = [
   "set-profile",
@@ -43,14 +46,50 @@ const createNotFoundError = (message: string): AppError => {
   return error;
 };
 
+const KYC_SELFIE_CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_KYC_SELFIE_CACHE_ENTRIES = 100;
+
+const toOptimizedCloudinaryUrl = (url: string): string => {
+  if (
+    !url.includes("res.cloudinary.com") ||
+    !url.includes("/upload/") ||
+    url.includes("/upload/w_")
+  ) {
+    return url;
+  }
+  return url.replace("/upload/", "/upload/w_720,q_auto,f_jpg/");
+};
+
 class ProfileService {
+  private kycSelfieCache = new Map<
+    string,
+    { buffer: Buffer; expiresAt: number }
+  >();
+
+  private setCachedKycSelfie(userId: string, buffer: Buffer): void {
+    if (this.kycSelfieCache.size >= MAX_KYC_SELFIE_CACHE_ENTRIES) {
+      const oldestKey = this.kycSelfieCache.keys().next().value;
+      if (oldestKey) this.kycSelfieCache.delete(oldestKey);
+    }
+    this.kycSelfieCache.set(userId, {
+      buffer,
+      expiresAt: Date.now() + KYC_SELFIE_CACHE_TTL_MS,
+    });
+  }
+
   /**
-   * Retrieves the user's verified KYC selfie image buffer from either remote Cloudinary CDN
-   * or local disk fallback storage.
+   * Retrieves the user's verified KYC selfie image buffer from short-lived cache,
+   * optimized Cloudinary CDN, or local disk fallback storage.
    */
   private async getKycSelfieBuffer(
     userId: string,
   ): Promise<Buffer | undefined> {
+    const cached = this.kycSelfieCache.get(userId);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.buffer;
+    }
+    this.kycSelfieCache.delete(userId);
+
     const kyc = await ProfileRepository.findKycByUserId(userId);
     if (!kyc?.providerReference) {
       console.warn(
@@ -59,25 +98,21 @@ class ProfileService {
       return undefined;
     }
 
-    const ref = kyc.providerReference.trim();
-    console.log(
-      `[ProfileService] Retrieving KYC selfie for user ${userId} from: ${ref}`,
-    );
+    const rawRef = kyc.providerReference.trim();
+    const ref = toOptimizedCloudinaryUrl(rawRef);
 
     // Case 1: Remote HTTP/HTTPS URL
     if (ref.startsWith("http://") || ref.startsWith("https://")) {
       try {
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 6000);
+        const timeoutId = setTimeout(() => controller.abort(), 5000);
         const response = await fetch(ref, { signal: controller.signal });
         clearTimeout(timeoutId);
 
         if (response.ok) {
           const arrayBuffer = await response.arrayBuffer();
           const buffer = Buffer.from(arrayBuffer);
-          console.log(
-            `[ProfileService] Successfully fetched remote KYC selfie (${buffer.length} bytes)`,
-          );
+          this.setCachedKycSelfie(userId, buffer);
           return buffer;
         }
       } catch (fetchErr) {
@@ -90,11 +125,11 @@ class ProfileService {
 
     // Case 2: Local disk file path (e.g. /uploads/profiles/... or relative/absolute path)
     try {
-      const cleanPath = ref.startsWith("/") ? ref.slice(1) : ref;
+      const cleanPath = rawRef.startsWith("/") ? rawRef.slice(1) : rawRef;
       const candidates = [
-        ref,
+        rawRef,
         path.join(process.cwd(), cleanPath),
-        path.join(process.cwd(), ref),
+        path.join(process.cwd(), rawRef),
         path.join(
           process.cwd(),
           "uploads",
@@ -105,23 +140,61 @@ class ProfileService {
       for (const candidate of candidates) {
         if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
           const buffer = await fs.promises.readFile(candidate);
-          console.log(
-            `[ProfileService] Successfully loaded local KYC selfie from ${candidate} (${buffer.length} bytes)`,
-          );
+          this.setCachedKycSelfie(userId, buffer);
           return buffer;
         }
       }
     } catch (fsErr) {
       console.warn(
-        `[ProfileService] Failed to read local KYC selfie file ${ref}:`,
+        `[ProfileService] Failed to read local KYC selfie file ${rawRef}:`,
         fsErr,
       );
     }
 
     console.warn(
-      `[ProfileService] Could not resolve KYC selfie image buffer from ref: ${ref}`,
+      `[ProfileService] Could not resolve KYC selfie image buffer from ref: ${rawRef}`,
     );
     return undefined;
+  }
+
+  private async verifyPrimaryFaceSoloAndMatch(
+    fileBuffer: Buffer,
+    selfieBuffer?: Buffer,
+  ): Promise<void> {
+    if (selfieBuffer) {
+      const match = await RekognitionService.compareFaces(
+        selfieBuffer,
+        fileBuffer,
+        undefined,
+        "main_profile",
+      );
+      if (!match.isMatch) {
+        const isGroupPhoto = Boolean(
+          match.error?.toLowerCase().includes("group photo"),
+        );
+        const error = new Error(
+          match.error ||
+            "Main profile photo does not match your verified selfie. Please upload a clear photo of yourself.",
+        ) as AppError;
+        error.statusCode = 400;
+        error.code = isGroupPhoto
+          ? "GROUP_PHOTO_NOT_ALLOWED"
+          : "MAIN_PROFILE_MISMATCH";
+        throw error;
+      }
+      return;
+    }
+
+    const soloCheck = await RekognitionService.detectSingleFace(fileBuffer);
+    if (!soloCheck.valid) {
+      const error = new Error(
+        soloCheck.error ||
+          "Your main profile photo must be a clear solo photo of yourself.",
+      ) as AppError;
+      error.statusCode = 400;
+      error.code = soloCheck.code || "INVALID_PRIMARY_PHOTO";
+      throw error;
+    }
   }
 
   private async validatePhotoCandidate(
@@ -129,19 +202,6 @@ class ProfileService {
     isPrimary: boolean,
     selfieBuffer?: Buffer,
   ): Promise<void> {
-    const aiCheck = await RekognitionService.detectAiOrSyntheticImage(
-      file.buffer,
-    );
-    if (aiCheck.isAiGenerated) {
-      const error = new Error(
-        aiCheck.reason ||
-        "AI-generated or synthetic images are not supported. Please upload a real, genuine photo of yourself.",
-      ) as AppError;
-      error.statusCode = 400;
-      error.code = "AI_GENERATED_IMAGE_NOT_SUPPORTED";
-      throw error;
-    }
-
     const validation = validateProfilePhoto(
       file.buffer,
       file.originalname,
@@ -156,22 +216,21 @@ class ProfileService {
       throw error;
     }
 
-    if (isPrimary && selfieBuffer) {
-      const match = await RekognitionService.compareFaces(
-        selfieBuffer,
-        file.buffer,
-        undefined,
-        "main_profile",
-      );
-      if (!match.isMatch) {
-        const error = new Error(
-          match.error ||
-          "Main profile photo does not match your verified selfie. Please upload a clear photo of yourself.",
-        ) as AppError;
-        error.statusCode = 400;
-        error.code = "MAIN_PROFILE_MISMATCH";
-        throw error;
-      }
+    const [aiCheck] = await Promise.all([
+      RekognitionService.detectAiOrSyntheticImage(file.buffer),
+      isPrimary
+        ? this.verifyPrimaryFaceSoloAndMatch(file.buffer, selfieBuffer)
+        : Promise.resolve(),
+    ]);
+
+    if (aiCheck.isAiGenerated) {
+      const error = new Error(
+        aiCheck.reason ||
+          "AI-generated or synthetic images are not supported. Please upload a real, genuine photo of yourself.",
+      ) as AppError;
+      error.statusCode = 400;
+      error.code = "AI_GENERATED_IMAGE_NOT_SUPPORTED";
+      throw error;
     }
   }
 
@@ -230,11 +289,13 @@ class ProfileService {
       throw error;
     }
 
-    // 2. Strict pre-upload validation: AI-generation check & selfie matching for primary photo
-    for (const [index, file] of files.entries()) {
-      const isPrimary = isUpdatingPrimary && index === 0;
-      await this.validatePhotoCandidate(file, isPrimary, selfieBuffer);
-    }
+    // 2. Parallel pre-upload validation: AI check & solo+selfie matching for primary photo
+    await Promise.all(
+      files.map((file, index) => {
+        const isPrimary = isUpdatingPrimary && index === 0;
+        return this.validatePhotoCandidate(file, isPrimary, selfieBuffer);
+      }),
+    );
 
     const uploadedAssets: Array<{
       publicId: string;
@@ -243,18 +304,21 @@ class ProfileService {
     }> = [];
 
     try {
-      for (const file of files) {
-        const uploadedAsset = await uploadProfilePhoto(
-          file.buffer,
-          userId,
-          file.originalname,
-        );
-        uploadedAssets.push({
-          publicId: uploadedAsset.public_id,
-          file,
-          url: uploadedAsset.secure_url,
-        });
-      }
+      const cloudUploads = await Promise.all(
+        files.map(async (file) => {
+          const uploadedAsset = await uploadProfilePhoto(
+            file.buffer,
+            userId,
+            file.originalname,
+          );
+          return {
+            publicId: uploadedAsset.public_id,
+            file,
+            url: uploadedAsset.secure_url,
+          };
+        }),
+      );
+      uploadedAssets.push(...cloudUploads);
 
       if (replaceAll && existingPhotos.length > 0) {
         for (const oldPhoto of existingPhotos) {
@@ -610,7 +674,7 @@ class ProfileService {
       throw error;
     }
 
-    // Validate Government ID document photo
+    // Validate Government ID document format
     const docValidation = await validateKycDocument(
       documentImage.buffer,
       documentImage.originalName,
@@ -625,34 +689,6 @@ class ProfileService {
       throw error;
     }
 
-    // 1. Check if Government ID is AI-generated
-    const docAi = await RekognitionService.detectAiOrSyntheticImage(
-      documentImage.buffer,
-    );
-    if (docAi.isAiGenerated) {
-      const error = new Error(
-        "AI-generated or synthetic images are not supported. Please upload a real, genuine photo of your Government ID.",
-      ) as AppError;
-      error.statusCode = 400;
-      error.code = "AI_GENERATED_IMAGE_NOT_SUPPORTED";
-      throw error;
-    }
-
-    // 2. Verify Document Type via Cloud OCR (Ensures document is one of 4 allowed IDs and matches selection)
-    const docCheck = await RekognitionService.verifyDocumentType(
-      documentImage.buffer,
-      documentType,
-    );
-    if (!docCheck.isValidDocument) {
-      const error = new Error(docCheck.error) as AppError;
-      error.statusCode = 400;
-      error.code = "DOCUMENT_TYPE_MISMATCH";
-      throw error;
-    }
-
-    let kycFaceMatch: any;
-
-    // Validate Selfie photo if provided
     if (selfieImage) {
       const selfieValidation = validateSelfiePhoto(
         selfieImage.buffer,
@@ -666,103 +702,88 @@ class ProfileService {
         error.code = selfieValidation.code || "INVALID_SELFIE";
         throw error;
       }
-
-      // Check if selfie is an AI-generated or synthetic image
-      const selfieAi = await RekognitionService.detectAiOrSyntheticImage(
-        selfieImage.buffer,
-      );
-      if (selfieAi.isAiGenerated) {
-        const error = new Error(
-          "AI-generated or synthetic images are not supported. Please take a live camera selfie.",
-        ) as AppError;
-        error.statusCode = 400;
-        error.code = "AI_GENERATED_IMAGE_NOT_SUPPORTED";
-        throw error;
-      }
-
-      // Check for screen replay, glare, or spoofing indicators
-      const spoofCheck = await RekognitionService.detectScreenOrSpoof(
-        selfieImage.buffer,
-      );
-      if (spoofCheck.isSpoof) {
-        const error = new Error(
-          spoofCheck.reason ||
-          "Screen or spoofed selfie detected. Please take a live selfie of your real face.",
-        ) as AppError;
-        error.statusCode = 400;
-        error.code = spoofCheck.code || "SCREEN_SPOOF_DETECTED";
-        throw error;
-      }
-
-      // 2. Biometric Triangle Check: Match Government ID Photo against Live Selfie via AWS Rekognition
-      kycFaceMatch = await RekognitionService.compareFaces(
-        documentImage.buffer,
-        selfieImage.buffer,
-        undefined,
-        "kyc",
-      );
-      if (!kycFaceMatch.isMatch) {
-        const error = new Error(
-          kycFaceMatch.error ||
-          "Biometric mismatch: The face on your live selfie does not match the photo on your Government ID.",
-        ) as AppError;
-        error.statusCode = 400;
-        error.code = "KYC_FACE_MISMATCH";
-        throw error;
-      }
-
-      // 3. Gender Verification: Verify user profile gender matches selfie and Gov ID
-      try {
-        const userProfile = await ProfileRepository.findByUserId(userId);
-        if (userProfile && userProfile.gender) {
-          const genderCheck = await RekognitionService.verifyGender(
-            selfieImage.buffer,
-            documentImage.buffer,
-            userProfile.gender,
-          );
-          if (!genderCheck.isMatch) {
-            const error = new Error(
-              genderCheck.error ||
-              `Gender Mismatch: You selected ${userProfile.gender} in your profile, but uploaded a mismatched Government ID or selfie.`,
-            ) as AppError;
-            error.statusCode = 400;
-            error.code = "GENDER_MISMATCH";
-            throw error;
-          }
-        }
-      } catch (genderErr: any) {
-        if (genderErr?.code === "GENDER_MISMATCH") {
-          throw genderErr;
-        }
-        console.warn("⚠️ Gender verification check skipped due to non-blocking error:", genderErr);
-      }
     }
 
-    let selfieUrl: string | undefined;
-    let selfiePublicId: string | undefined;
+    const userProfile = await ProfileRepository.findByUserId(userId);
+    const expectedGender = userProfile?.gender;
+
+    // Run Document checks, Selfie checks, and Biometric Face Match ALL in parallel
+    const [docAnalysis, selfieAnalysis, kycFaceMatch] = await Promise.all([
+      RekognitionService.analyzeDocument(
+        documentImage.buffer,
+        documentType,
+        expectedGender,
+      ),
+      selfieImage
+        ? RekognitionService.analyzeSelfie(selfieImage.buffer, expectedGender)
+        : Promise.resolve<SelfieAnalysisResult>({ valid: true }),
+      selfieImage
+        ? RekognitionService.compareFaces(
+            documentImage.buffer,
+            selfieImage.buffer,
+            undefined,
+            "kyc",
+          )
+        : Promise.resolve(undefined),
+    ]);
+
+    if (!docAnalysis.valid) {
+      const error = new Error(
+        docAnalysis.error || "Invalid government ID document",
+      ) as AppError;
+      error.statusCode = 400;
+      error.code = docAnalysis.code || "DOCUMENT_TYPE_MISMATCH";
+      throw error;
+    }
+
+    if (!selfieAnalysis.valid) {
+      const error = new Error(
+        selfieAnalysis.error || "Invalid selfie photo",
+      ) as AppError;
+      error.statusCode = 400;
+      error.code = selfieAnalysis.code || "INVALID_SELFIE";
+      throw error;
+    }
+
+    if (kycFaceMatch && !kycFaceMatch.isMatch) {
+      const error = new Error(
+        kycFaceMatch.error ||
+          "Biometric mismatch: The face on your live selfie does not match the photo on your Government ID.",
+      ) as AppError;
+      error.statusCode = 400;
+      error.code = "KYC_FACE_MISMATCH";
+      throw error;
+    }
 
     if (selfieImage) {
-      try {
-        const selfieAsset = await uploadProfilePhoto(
-          selfieImage.buffer,
-          `${userId}-kyc-selfie`,
-          selfieImage.originalName,
-        );
-        selfieUrl = selfieAsset.secure_url;
-        selfiePublicId = selfieAsset.public_id;
-      } catch (selfieUploadError) {
-        console.warn("Failed to upload KYC selfie asset:", selfieUploadError);
-      }
+      this.setCachedKycSelfie(userId, selfieImage.buffer);
     }
 
     const documentNumberHash = createHash("sha256")
       .update(documentNumber ?? `${userId}:${documentType}`)
       .digest("hex");
-    const uploadedAsset = await uploadProfilePhoto(
-      documentImage.buffer,
-      `${userId}-kyc`,
-      documentImage.originalName,
-    );
+
+    // Upload document and selfie assets in parallel
+    const [uploadedAsset, selfieAssetResult] = await Promise.all([
+      uploadProfilePhoto(
+        documentImage.buffer,
+        `${userId}-kyc`,
+        documentImage.originalName,
+      ),
+      selfieImage
+        ? uploadProfilePhoto(
+            selfieImage.buffer,
+            `${userId}-kyc-selfie`,
+            selfieImage.originalName,
+          ).catch((selfieUploadError) => {
+            console.warn("Failed to upload KYC selfie asset:", selfieUploadError);
+            return null;
+          })
+        : Promise.resolve(null),
+    ]);
+
+    const selfieUrl = selfieAssetResult?.secure_url;
+    const selfiePublicId = selfieAssetResult?.public_id;
 
     try {
       const kyc = await ProfileRepository.upsertKyc(
@@ -823,28 +844,16 @@ class ProfileService {
       throw error;
     }
 
-    // 1. Check if Government ID is AI-generated
-    const docAi = await RekognitionService.detectAiOrSyntheticImage(
-      file.buffer,
-    );
-    if (docAi.isAiGenerated) {
-      const error = new Error(
-        "AI-generated or synthetic images are not supported. Please upload a real, genuine photo of your Government ID.",
-      ) as AppError;
-      error.statusCode = 400;
-      error.code = "AI_GENERATED_IMAGE_NOT_SUPPORTED";
-      throw error;
-    }
-
-    // 2. Verify Document Type via Cloud OCR (Ensures document is one of 4 allowed IDs and matches selection)
-    const docCheck = await RekognitionService.verifyDocumentType(
+    const docAnalysis = await RekognitionService.analyzeDocument(
       file.buffer,
       documentType,
     );
-    if (!docCheck.isValidDocument) {
-      const error = new Error(docCheck.error) as AppError;
+    if (!docAnalysis.valid) {
+      const error = new Error(
+        docAnalysis.error || "Invalid government ID photo",
+      ) as AppError;
       error.statusCode = 400;
-      error.code = "DOCUMENT_TYPE_MISMATCH";
+      error.code = docAnalysis.code || "DOCUMENT_TYPE_MISMATCH";
       throw error;
     }
 
@@ -879,29 +888,14 @@ class ProfileService {
       throw error;
     }
 
-    const aiCheck = await RekognitionService.detectAiOrSyntheticImage(
-      file.buffer,
-    );
-    if (aiCheck.isAiGenerated) {
+    const selfieAnalysis = await RekognitionService.analyzeSelfie(file.buffer);
+    if (!selfieAnalysis.valid) {
       const error = new Error(
-        aiCheck.reason ||
-        "AI-generated or synthetic images are not supported. Please take a live camera selfie.",
+        selfieAnalysis.error ||
+          "Screen or spoofed selfie detected. Please take a live selfie of your real face.",
       ) as AppError;
       error.statusCode = 400;
-      error.code = "AI_GENERATED_IMAGE_NOT_SUPPORTED";
-      throw error;
-    }
-
-    const spoofCheck = await RekognitionService.detectScreenOrSpoof(
-      file.buffer,
-    );
-    if (spoofCheck.isSpoof) {
-      const error = new Error(
-        spoofCheck.reason ||
-        "Screen or spoofed selfie detected. Please take a live selfie of your real face.",
-      ) as AppError;
-      error.statusCode = 400;
-      error.code = spoofCheck.code || "SCREEN_SPOOF_DETECTED";
+      error.code = selfieAnalysis.code || "SCREEN_SPOOF_DETECTED";
       throw error;
     }
 
@@ -924,53 +918,6 @@ class ProfileService {
       throw error;
     }
 
-    // Check if photo is AI generated / synthetic
-    const aiCheck = await RekognitionService.detectAiOrSyntheticImage(file.buffer);
-    if (aiCheck.isAiGenerated) {
-      const error = new Error(
-        aiCheck.reason ||
-        "AI-generated or synthetic images are not supported. Please upload a real, genuine photo of yourself.",
-      ) as AppError;
-      error.statusCode = 400;
-      error.code = "AI_GENERATED_IMAGE_NOT_SUPPORTED";
-      throw error;
-    }
-
-    let selfieBuffer: Buffer | undefined;
-    let biometricVerified = false;
-
-    if (isPrimary) {
-      try {
-        selfieBuffer = await this.getKycSelfieBuffer(userId);
-      } catch (selfieErr) {
-        console.warn("[validateSinglePhoto] Failed to load KYC selfie:", selfieErr);
-      }
-
-      console.log(
-        `[validateSinglePhoto] User ${userId}, isPrimary=${isPrimary}, selfieBuffer available: ${Boolean(selfieBuffer)}`,
-      );
-
-      // Biometric Triangle Check: Match Main Profile Photo against Verified Selfie via AWS Rekognition
-      if (selfieBuffer) {
-        const profileFaceMatch = await RekognitionService.compareFaces(
-          selfieBuffer,
-          file.buffer,
-          undefined,
-          "main_profile",
-        );
-        if (!profileFaceMatch.isMatch) {
-          const error = new Error(
-            profileFaceMatch.error ||
-            "Main profile photo does not match your verified selfie. Please upload a clear photo of yourself.",
-          ) as AppError;
-          error.statusCode = 400;
-          error.code = "MAIN_PROFILE_MISMATCH";
-          throw error;
-        }
-        biometricVerified = true;
-      }
-    }
-
     const validation = validateProfilePhoto(
       file.buffer,
       file.originalName,
@@ -981,6 +928,33 @@ class ProfileService {
       const error = new Error(validation.error || "Invalid photo") as AppError;
       error.statusCode = 400;
       error.code = validation.code || "INVALID_PHOTO";
+      throw error;
+    }
+
+    const selfieBuffer = isPrimary
+      ? await this.getKycSelfieBuffer(userId).catch((selfieErr) => {
+          console.warn(
+            "[validateSinglePhoto] Failed to load KYC selfie:",
+            selfieErr,
+          );
+          return undefined;
+        })
+      : undefined;
+
+    const [aiCheck] = await Promise.all([
+      RekognitionService.detectAiOrSyntheticImage(file.buffer),
+      isPrimary
+        ? this.verifyPrimaryFaceSoloAndMatch(file.buffer, selfieBuffer)
+        : Promise.resolve(),
+    ]);
+
+    if (aiCheck.isAiGenerated) {
+      const error = new Error(
+        aiCheck.reason ||
+          "AI-generated or synthetic images are not supported. Please upload a real, genuine photo of yourself.",
+      ) as AppError;
+      error.statusCode = 400;
+      error.code = "AI_GENERATED_IMAGE_NOT_SUPPORTED";
       throw error;
     }
 

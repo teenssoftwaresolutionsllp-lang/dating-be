@@ -1,7 +1,9 @@
 import {
   and,
+  count,
   desc,
   eq,
+  gte,
   inArray,
   isNull,
   isNotNull,
@@ -11,6 +13,7 @@ import {
 } from "drizzle-orm";
 import { cloudinaryConfigured } from "../config/cloudinary";
 import { getPhoneLoginAction } from "../services/account-lifecycle.rules";
+import { evaluateOtpQuota, type OtpQuotaCode } from "../services/otp-spam.rules";
 import { db } from "../db/index";
 import {
   accountDeletionMedia,
@@ -21,6 +24,7 @@ import {
   messages,
   otpVerifications,
   profilePhotos,
+  userDevices,
   userSessions,
   userLoginEvents,
   users,
@@ -188,6 +192,9 @@ const deleteUserInTransaction = async (
           )
         : eq(otpVerifications.userId, userId),
     );
+  await transaction
+    .delete(userDevices)
+    .where(eq(userDevices.userId, userId));
   await transaction.delete(users).where(eq(users.id, userId));
   return jobIds;
 };
@@ -215,7 +222,8 @@ export type RequestDeletionOtpResult =
   | { ok: true; phone: string }
   | {
       ok: false;
-      code: "ACCOUNT_NOT_FOUND" | "OTP_COOLDOWN_ACTIVE";
+      code: "ACCOUNT_NOT_FOUND" | OtpQuotaCode;
+      message?: string;
       remainingSeconds?: number;
     };
 
@@ -255,6 +263,13 @@ class AccountRepository {
         .set({ revokedAt: now })
         .where(
           and(eq(userSessions.userId, userId), isNull(userSessions.revokedAt)),
+        );
+
+      await transaction
+        .update(userDevices)
+        .set({ revokedAt: now })
+        .where(
+          and(eq(userDevices.userId, userId), isNull(userDevices.revokedAt)),
         );
 
       return deactivatedUser;
@@ -410,31 +425,59 @@ class AccountRepository {
         return { ok: false, code: "ACCOUNT_NOT_FOUND" };
       }
 
-      const [latestOtp] = await transaction
-        .select()
-        .from(otpVerifications)
-        .where(
-          and(
-            eq(otpVerifications.userId, userId),
-            eq(otpVerifications.purpose, "DELETE_ACCOUNT"),
-            isNull(otpVerifications.verifiedAt),
-          ),
-        )
-        .orderBy(desc(otpVerifications.createdAt))
-        .limit(1);
+      const oneHourAgo = new Date(now.getTime() - 60 * 60 * 1000);
+      const oneDayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
 
-      if (latestOtp) {
-        const elapsedSeconds = Math.floor(
-          (now.getTime() - latestOtp.createdAt.getTime()) / 1000,
-        );
-        const remainingSeconds = resendCooldownSeconds - elapsedSeconds;
-        if (remainingSeconds > 0) {
-          return {
-            ok: false,
-            code: "OTP_COOLDOWN_ACTIVE",
-            remainingSeconds,
-          };
-        }
+      const [[latestOtp], [hourlyRow], [dailyRow]] = await Promise.all([
+        transaction
+          .select({ createdAt: otpVerifications.createdAt })
+          .from(otpVerifications)
+          .where(
+            and(
+              eq(otpVerifications.userId, userId),
+              eq(otpVerifications.purpose, "DELETE_ACCOUNT"),
+              isNull(otpVerifications.verifiedAt),
+            ),
+          )
+          .orderBy(desc(otpVerifications.createdAt))
+          .limit(1),
+        transaction
+          .select({ total: count() })
+          .from(otpVerifications)
+          .where(
+            and(
+              eq(otpVerifications.userId, userId),
+              eq(otpVerifications.purpose, "DELETE_ACCOUNT"),
+              gte(otpVerifications.createdAt, oneHourAgo),
+            ),
+          ),
+        transaction
+          .select({ total: count() })
+          .from(otpVerifications)
+          .where(
+            and(
+              eq(otpVerifications.userId, userId),
+              eq(otpVerifications.purpose, "DELETE_ACCOUNT"),
+              gte(otpVerifications.createdAt, oneDayAgo),
+            ),
+          ),
+      ]);
+
+      const quota = evaluateOtpQuota({
+        now,
+        latestCreatedAt: latestOtp?.createdAt ?? null,
+        hourlyCount: Number(hourlyRow?.total ?? 0),
+        dailyCount: Number(dailyRow?.total ?? 0),
+        resendCooldownSeconds,
+      });
+
+      if (!quota.allowed) {
+        return {
+          ok: false,
+          code: quota.code,
+          message: quota.message,
+          remainingSeconds: quota.remainingSeconds,
+        };
       }
 
       await transaction.insert(otpVerifications).values({

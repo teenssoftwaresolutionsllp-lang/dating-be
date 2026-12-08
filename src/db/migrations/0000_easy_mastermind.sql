@@ -183,7 +183,7 @@ CREATE TABLE "users" (
 	"deleted_at" timestamp with time zone,
 	CONSTRAINT "users_email_unique" UNIQUE("email"),
 	CONSTRAINT "users_failed_attempts_non_negative_check" CHECK ("users"."failed_login_attempts" >= 0),
-	CONSTRAINT "users_preferred_language_check" CHECK ("users"."preferred_language" IN ('en', 'te'))
+	CONSTRAINT "users_preferred_language_check" CHECK ("users"."preferred_language" IN ('en', 'te', 'hi'))
 );
 --> statement-breakpoint
 CREATE TABLE "conversation_members" (
@@ -387,6 +387,15 @@ CREATE TABLE "profile_photos" (
 	"deleted_at" timestamp with time zone
 );
 --> statement-breakpoint
+CREATE TABLE "profile_views" (
+	"id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
+	"viewer_id" uuid NOT NULL,
+	"viewed_user_id" uuid NOT NULL,
+	"viewed_at" timestamp with time zone DEFAULT now() NOT NULL,
+	"seen_at" timestamp with time zone,
+	CONSTRAINT "profile_views_prevent_self_view_check" CHECK ("profile_views"."viewer_id" <> "profile_views"."viewed_user_id")
+);
+--> statement-breakpoint
 CREATE TABLE "push_notification_deliveries" (
 	"id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
 	"notification_id" uuid NOT NULL,
@@ -420,6 +429,17 @@ CREATE TABLE "reports" (
 	CONSTRAINT "reports_prevent_self_report_check" CHECK ("reports"."reporter_id" <> "reports"."reported_user_id")
 );
 --> statement-breakpoint
+CREATE TABLE "support_reports" (
+	"id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
+	"user_id" uuid NOT NULL,
+	"category" varchar(50) NOT NULL,
+	"subject" varchar(150) NOT NULL,
+	"description" text NOT NULL,
+	"status" varchar(20) DEFAULT 'open' NOT NULL,
+	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
+	"updated_at" timestamp with time zone DEFAULT now() NOT NULL
+);
+--> statement-breakpoint
 CREATE TABLE "swipe_events" (
 	"id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
 	"user_id" uuid NOT NULL,
@@ -435,6 +455,7 @@ CREATE TABLE "swipes" (
 	"target_user_id" uuid NOT NULL,
 	"action" varchar(20) NOT NULL,
 	"source" varchar(30),
+	"seen_at" timestamp with time zone,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "swipes_prevent_self_swipe_check" CHECK ("swipes"."user_id" <> "swipes"."target_user_id")
@@ -563,12 +584,15 @@ ALTER TABLE "messages" ADD CONSTRAINT "messages_conversation_id_conversations_id
 ALTER TABLE "messages" ADD CONSTRAINT "messages_sender_id_users_id_fk" FOREIGN KEY ("sender_id") REFERENCES "public"."users"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "notifications" ADD CONSTRAINT "notifications_user_id_users_id_fk" FOREIGN KEY ("user_id") REFERENCES "public"."users"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "profile_photos" ADD CONSTRAINT "profile_photos_user_id_users_id_fk" FOREIGN KEY ("user_id") REFERENCES "public"."users"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "profile_views" ADD CONSTRAINT "profile_views_viewer_id_users_id_fk" FOREIGN KEY ("viewer_id") REFERENCES "public"."users"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "profile_views" ADD CONSTRAINT "profile_views_viewed_user_id_users_id_fk" FOREIGN KEY ("viewed_user_id") REFERENCES "public"."users"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "push_notification_deliveries" ADD CONSTRAINT "push_notification_deliveries_notification_id_notifications_id_fk" FOREIGN KEY ("notification_id") REFERENCES "public"."notifications"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "push_notification_deliveries" ADD CONSTRAINT "push_notification_deliveries_device_id_user_devices_id_fk" FOREIGN KEY ("device_id") REFERENCES "public"."user_devices"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "report_actions" ADD CONSTRAINT "report_actions_report_id_reports_id_fk" FOREIGN KEY ("report_id") REFERENCES "public"."reports"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "report_actions" ADD CONSTRAINT "report_actions_moderator_id_users_id_fk" FOREIGN KEY ("moderator_id") REFERENCES "public"."users"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "reports" ADD CONSTRAINT "reports_reporter_id_users_id_fk" FOREIGN KEY ("reporter_id") REFERENCES "public"."users"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "reports" ADD CONSTRAINT "reports_reported_user_id_users_id_fk" FOREIGN KEY ("reported_user_id") REFERENCES "public"."users"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "support_reports" ADD CONSTRAINT "support_reports_user_id_users_id_fk" FOREIGN KEY ("user_id") REFERENCES "public"."users"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "swipe_events" ADD CONSTRAINT "swipe_events_user_id_users_id_fk" FOREIGN KEY ("user_id") REFERENCES "public"."users"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "swipe_events" ADD CONSTRAINT "swipe_events_target_user_id_users_id_fk" FOREIGN KEY ("target_user_id") REFERENCES "public"."users"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "swipes" ADD CONSTRAINT "swipes_user_id_users_id_fk" FOREIGN KEY ("user_id") REFERENCES "public"."users"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
@@ -659,6 +683,9 @@ CREATE INDEX "profile_photos_user_id_idx" ON "profile_photos" USING btree ("user
 CREATE INDEX "profile_photos_user_order_idx" ON "profile_photos" USING btree ("user_id","display_order");--> statement-breakpoint
 CREATE INDEX "profile_photos_user_primary_idx" ON "profile_photos" USING btree ("user_id","is_primary");--> statement-breakpoint
 CREATE INDEX "profile_photos_moderation_status_idx" ON "profile_photos" USING btree ("moderation_status");--> statement-breakpoint
+CREATE UNIQUE INDEX "profile_views_viewer_viewed_unique_idx" ON "profile_views" USING btree ("viewer_id","viewed_user_id");--> statement-breakpoint
+CREATE INDEX "profile_views_owner_viewed_at_idx" ON "profile_views" USING btree ("viewed_user_id","viewed_at");--> statement-breakpoint
+CREATE INDEX "profile_views_owner_seen_at_idx" ON "profile_views" USING btree ("viewed_user_id","seen_at");--> statement-breakpoint
 CREATE INDEX "push_delivery_notif_idx" ON "push_notification_deliveries" USING btree ("notification_id");--> statement-breakpoint
 CREATE INDEX "push_delivery_device_idx" ON "push_notification_deliveries" USING btree ("device_id");--> statement-breakpoint
 CREATE INDEX "push_delivery_status_idx" ON "push_notification_deliveries" USING btree ("status");--> statement-breakpoint
@@ -669,6 +696,9 @@ CREATE INDEX "reports_reporter_id_idx" ON "reports" USING btree ("reporter_id");
 CREATE INDEX "reports_reported_user_id_idx" ON "reports" USING btree ("reported_user_id");--> statement-breakpoint
 CREATE INDEX "reports_status_idx" ON "reports" USING btree ("status");--> statement-breakpoint
 CREATE INDEX "reports_created_at_idx" ON "reports" USING btree ("created_at");--> statement-breakpoint
+CREATE INDEX "support_reports_user_id_idx" ON "support_reports" USING btree ("user_id");--> statement-breakpoint
+CREATE INDEX "support_reports_status_idx" ON "support_reports" USING btree ("status");--> statement-breakpoint
+CREATE INDEX "support_reports_created_at_idx" ON "support_reports" USING btree ("created_at");--> statement-breakpoint
 CREATE INDEX "swipe_events_user_id_idx" ON "swipe_events" USING btree ("user_id");--> statement-breakpoint
 CREATE INDEX "swipe_events_target_user_id_idx" ON "swipe_events" USING btree ("target_user_id");--> statement-breakpoint
 CREATE INDEX "swipe_events_created_at_idx" ON "swipe_events" USING btree ("created_at");--> statement-breakpoint

@@ -5,15 +5,8 @@
     {
       "idx": 0,
       "version": "7",
-      "when": 1794545901997,
-      "tag": "0000_uneven_turbo",
-      "breakpoints": true
-    },
-    {
-      "idx": 1,
-      "version": "7",
-      "when": 1794995783451,
-      "tag": "0001_even_baron_zemo",
+      "when": 1796704502462,
+      "tag": "0000_easy_mastermind",
       "breakpoints": true
     }
   ]

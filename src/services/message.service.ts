@@ -237,6 +237,18 @@ export class MessageService {
   }: GetConversationParams): Promise<ConversationHistory> {
     const currentPage = Math.max(1, page);
     const pageLimit = Math.min(100, Math.max(1, limit));
+    const [partnerAccount] = await db
+      .select({ id: users.id, status: users.status })
+      .from(users)
+      .where(eq(users.id, otherUserId))
+      .limit(1);
+    const isUnavailable = !partnerAccount || partnerAccount.status !== "active";
+    const unavailableReason = !partnerAccount
+      ? "User is no longer available."
+      : partnerAccount.status !== "active"
+        ? "Account unavailable."
+        : undefined;
+
     const conversation = await findConversation(userId, otherUserId);
     if (!conversation) {
       const user1Id = userId < otherUserId ? userId : otherUserId;
@@ -251,11 +263,14 @@ export class MessageService {
         page: currentPage,
         limit: pageLimit,
         totalPages: 0,
+        matchId: match?.id ?? null,
         isMatched: match?.status === "active",
         messagesRemaining:
           match?.status === "active"
             ? null
             : PRE_MATCH_MESSAGE_LIMIT,
+        isUnavailable,
+        unavailableReason,
       };
     }
 
@@ -274,33 +289,23 @@ export class MessageService {
       .orderBy(desc(messages.createdAt))
       .limit(pageLimit)
       .offset((currentPage - 1) * pageLimit);
-    const incomingMessageIds = rows
-      .filter((message) => message.senderId !== userId)
-      .map((message) => message.id);
 
-    if (incomingMessageIds.length > 0) {
-      await db
-        .insert(messageReads)
-        .values(
-          incomingMessageIds.map((messageId) => ({ messageId, userId })),
-        )
-        .onConflictDoNothing();
-    }
+    await this.markConversationAsRead(userId, otherUserId, conversation.conversationId);
 
     const receipts =
       rows.length > 0
         ? await db
-            .select({
-              messageId: messageReads.messageId,
-              userId: messageReads.userId,
-            })
-            .from(messageReads)
-            .where(
-              inArray(
-                messageReads.messageId,
-                rows.map((message) => message.id),
-              ),
-            )
+          .select({
+            messageId: messageReads.messageId,
+            userId: messageReads.userId,
+          })
+          .from(messageReads)
+          .where(
+            inArray(
+              messageReads.messageId,
+              rows.map((message) => message.id),
+            ),
+          )
         : [];
     const readByUser = new Set(
       receipts.map((receipt) => `${receipt.messageId}:${receipt.userId}`),
@@ -340,11 +345,14 @@ export class MessageService {
       page: currentPage,
       limit: pageLimit,
       totalPages,
+      matchId: conversation.matchId,
       isMatched: conversation.matchStatus === "active",
       messagesRemaining:
         conversation.matchStatus === "active"
           ? null
           : Math.max(0, PRE_MATCH_MESSAGE_LIMIT - sentCount),
+      isUnavailable,
+      unavailableReason,
     };
   }
 
@@ -358,6 +366,7 @@ export class MessageService {
       .select({
         conversationId: conversationMembers.conversationId,
         updatedAt: conversations.updatedAt,
+        matchId: matches.id,
         matchStatus: matches.status,
       })
       .from(conversationMembers)
@@ -407,7 +416,11 @@ export class MessageService {
         .from(profiles)
         .where(inArray(profiles.userId, partnerIds)),
       db
-        .select({ id: users.id, lastActiveAt: users.lastActiveAt })
+        .select({
+          id: users.id,
+          status: users.status,
+          lastActiveAt: users.lastActiveAt,
+        })
         .from(users)
         .where(inArray(users.id, partnerIds)),
       db
@@ -495,27 +508,34 @@ export class MessageService {
           (record) => record.conversationId === membership.conversationId,
         )?.unreadCount ?? 0;
       const lastActivityAt = latestMessage?.createdAt ?? membership.updatedAt;
+      const isUnavailable = !account || account.status !== "active";
 
       return [
         {
           conversationId: membership.conversationId,
+          matchId: membership.matchId,
           partner: {
             id: partnerId,
-            name: profile?.name || "Matched User",
-            primaryPhoto: photo?.url ?? null,
-            isOnline: account?.lastActiveAt
-              ? Date.now() - account.lastActiveAt.getTime() < 10 * 60 * 1000
-              : false,
+            name: isUnavailable
+              ? "Account unavailable"
+              : profile?.name || "Matched User",
+            primaryPhoto: isUnavailable ? null : (photo?.url ?? null),
+            isOnline: isUnavailable
+              ? false
+              : account?.lastActiveAt
+                ? Date.now() - account.lastActiveAt.getTime() < 10 * 60 * 1000
+                : false,
+            isUnavailable,
           },
           lastMessage: latestMessage
             ? {
-                id: latestMessage.id,
-                content: latestMessage.content,
-                senderId: latestMessage.senderId,
-                messageType: latestMessage.messageType,
-                createdAt: latestMessage.createdAt,
-                isOwnMessage: latestMessage.senderId === userId,
-              }
+              id: latestMessage.id,
+              content: latestMessage.content,
+              senderId: latestMessage.senderId,
+              messageType: latestMessage.messageType,
+              createdAt: latestMessage.createdAt,
+              isOwnMessage: latestMessage.senderId === userId,
+            }
             : null,
           unreadCount,
           lastActivityAt,
@@ -523,13 +543,15 @@ export class MessageService {
           messagesRemaining: membership.matchStatus === "active"
             ? null
             : Math.max(
-                0,
-                PRE_MATCH_MESSAGE_LIMIT -
-                  (outgoingCounts.find(
-                    (record) =>
-                      record.conversationId === membership.conversationId,
-                  )?.sentCount ?? 0),
-              ),
+              0,
+              PRE_MATCH_MESSAGE_LIMIT -
+              (outgoingCounts.find(
+                (record) =>
+                  record.conversationId === membership.conversationId,
+              )?.sentCount ?? 0),
+            ),
+          isUnavailable,
+          unavailableReason: isUnavailable ? "Account unavailable" : undefined,
         },
       ];
     });
@@ -630,6 +652,51 @@ export class MessageService {
           .where(eq(matches.id, match.id));
       }
     });
+  }
+
+  /**
+   * Mark every unread incoming message in a conversation as read by userId.
+   */
+  static async markConversationAsRead(
+    userId: string,
+    otherUserId: string,
+    knownConversationId?: string,
+  ): Promise<{ conversationId: string | null; markedCount: number }> {
+    const conversationId =
+      knownConversationId ?? (await findConversation(userId, otherUserId))?.conversationId;
+    if (!conversationId) {
+      return { conversationId: null, markedCount: 0 };
+    }
+
+    const unreadRows = await db
+      .select({ messageId: messages.id })
+      .from(messages)
+      .leftJoin(
+        messageReads,
+        and(
+          eq(messageReads.messageId, messages.id),
+          eq(messageReads.userId, userId),
+        ),
+      )
+      .where(
+        and(
+          eq(messages.conversationId, conversationId),
+          isNull(messages.deletedAt),
+          ne(messages.senderId, userId),
+          isNull(messageReads.messageId),
+        ),
+      );
+
+    if (unreadRows.length === 0) {
+      return { conversationId, markedCount: 0 };
+    }
+
+    await db
+      .insert(messageReads)
+      .values(unreadRows.map((row) => ({ messageId: row.messageId, userId })))
+      .onConflictDoNothing();
+
+    return { conversationId, markedCount: unreadRows.length };
   }
 
   /**

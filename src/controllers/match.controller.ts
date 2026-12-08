@@ -3,6 +3,13 @@ import MatchService from "../services/match.service";
 import ApiResponse from "../utils/response";
 import type { SwipeDirection } from "../types/index";
 
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isValidUuid(value: unknown): value is string {
+  return typeof value === "string" && UUID_REGEX.test(value.trim());
+}
+
 /**
  * Resolve the current user ID from the authenticated request context.
  */
@@ -50,23 +57,24 @@ export class MatchController {
    */
   static async swipe(req: Request, res: Response): Promise<Response> {
     const userId = await resolveUserId(req);
-    const { targetUserId, direction } = req.body as {
-      targetUserId: string;
-      direction: SwipeDirection;
+    const { targetUserId, direction } = (req.body ?? {}) as {
+      targetUserId?: unknown;
+      direction?: SwipeDirection;
     };
 
     if (!userId) {
       return ApiResponse.error(res, {
-        statusCode: 400,
-        message: "No active user found in database. Please run 'npm run db:seed' first.",
-        code: "NO_USER_FOUND",
+        statusCode: 401,
+        message: "Unauthorized",
+        code: "UNAUTHORIZED",
       });
     }
 
-    if (!targetUserId || typeof targetUserId !== "string") {
+    if (!isValidUuid(targetUserId)) {
       return ApiResponse.error(res, {
         statusCode: 400,
-        message: "targetUserId is required in request body",
+        message:
+          "targetUserId must be a valid UUID (copy a candidate userId from GET /api/v1/matches/feed)",
         code: "VALIDATION_ERROR",
       });
     }
@@ -82,7 +90,7 @@ export class MatchController {
 
     const result = await MatchService.swipe({
       userId,
-      targetUserId,
+      targetUserId: targetUserId.trim(),
       direction,
     });
 
@@ -155,9 +163,34 @@ export class MatchController {
       meta: {
         activeUserId: userId,
         total: result.total,
+        unreadCount: result.unreadCount,
         page: result.page,
         limit: result.limit,
       },
+    });
+  }
+
+  /**
+   * POST /api/v1/matches/likes/mark-seen
+   * Mark all currently received likes as seen by the user
+   */
+  static async markLikesSeen(req: Request, res: Response): Promise<Response> {
+    const userId = await resolveUserId(req);
+
+    if (!userId) {
+      return ApiResponse.error(res, {
+        statusCode: 401,
+        message: "Unauthorized",
+        code: "UNAUTHORIZED",
+      });
+    }
+
+    const updatedCount = await MatchService.markLikesSeen(userId);
+
+    return ApiResponse.success(res, {
+      statusCode: 200,
+      message: "Received likes marked as seen",
+      data: { updatedCount },
     });
   }
 
@@ -237,10 +270,10 @@ export class MatchController {
       });
     }
 
-    if (!matchId) {
+    if (!isValidUuid(matchId)) {
       return ApiResponse.error(res, {
         statusCode: 400,
-        message: "matchId is required in URL parameters",
+        message: "matchId must be a valid UUID",
         code: "VALIDATION_ERROR",
       });
     }
@@ -270,10 +303,10 @@ export class MatchController {
       });
     }
 
-    if (!matchId) {
+    if (!isValidUuid(matchId)) {
       return ApiResponse.error(res, {
         statusCode: 400,
-        message: "matchId is required in URL parameters",
+        message: "matchId must be a valid UUID",
         code: "VALIDATION_ERROR",
       });
     }
@@ -292,29 +325,84 @@ export class MatchController {
    */
   static async blockUser(req: Request, res: Response): Promise<Response> {
     const userId = await resolveUserId(req);
-    const { targetUserId } = req.body as { targetUserId: string };
+    const { targetUserId } = (req.body ?? {}) as { targetUserId?: unknown };
 
     if (!userId) {
       return ApiResponse.error(res, {
-        statusCode: 400,
-        message: "No active user found in database.",
-        code: "NO_USER_FOUND",
+        statusCode: 401,
+        message: "Unauthorized",
+        code: "UNAUTHORIZED",
       });
     }
 
-    if (!targetUserId) {
+    if (!isValidUuid(targetUserId)) {
       return ApiResponse.error(res, {
         statusCode: 400,
-        message: "targetUserId is required in request body",
+        message: "targetUserId must be a valid UUID",
         code: "VALIDATION_ERROR",
       });
     }
 
-    await MatchService.blockUser(userId, targetUserId);
+    await MatchService.blockUser(userId, targetUserId.trim());
 
     return ApiResponse.success(res, {
       statusCode: 200,
       message: "User blocked successfully",
+    });
+  }
+
+  /**
+   * GET /api/v1/matches/blocked
+   * Get list of users blocked by the authenticated user
+   */
+  static async getBlockedUsers(req: Request, res: Response): Promise<Response> {
+    const userId = await resolveUserId(req);
+    if (!userId) {
+      return ApiResponse.error(res, {
+        statusCode: 401,
+        message: "Unauthorized",
+        code: "UNAUTHORIZED",
+      });
+    }
+
+    const blockedUsers = await MatchService.getBlockedUsers(userId);
+
+    return ApiResponse.success(res, {
+      statusCode: 200,
+      message: "Blocked users retrieved successfully",
+      data: blockedUsers,
+    });
+  }
+
+  /**
+   * DELETE /api/v1/matches/block/:targetUserId
+   * Unblock a previously blocked user
+   */
+  static async unblockUser(req: Request, res: Response): Promise<Response> {
+    const userId = await resolveUserId(req);
+    const targetUserId = req.params.targetUserId;
+
+    if (!userId) {
+      return ApiResponse.error(res, {
+        statusCode: 401,
+        message: "Unauthorized",
+        code: "UNAUTHORIZED",
+      });
+    }
+
+    if (!isValidUuid(targetUserId)) {
+      return ApiResponse.error(res, {
+        statusCode: 400,
+        message: "targetUserId must be a valid UUID",
+        code: "VALIDATION_ERROR",
+      });
+    }
+
+    await MatchService.unblockUser(userId, targetUserId.trim());
+
+    return ApiResponse.success(res, {
+      statusCode: 200,
+      message: "User unblocked successfully",
     });
   }
 
@@ -324,33 +412,34 @@ export class MatchController {
    */
   static async reportUser(req: Request, res: Response): Promise<Response> {
     const userId = await resolveUserId(req);
-    const { targetUserId, reason, description } = req.body as {
-      targetUserId: string;
-      reason: string;
+    const { targetUserId, reason, description, details } = (req.body ?? {}) as {
+      targetUserId?: unknown;
+      reason?: string;
       description?: string;
+      details?: string;
     };
 
     if (!userId) {
       return ApiResponse.error(res, {
-        statusCode: 400,
-        message: "No active user found in database.",
-        code: "NO_USER_FOUND",
+        statusCode: 401,
+        message: "Unauthorized",
+        code: "UNAUTHORIZED",
       });
     }
 
-    if (!targetUserId || !reason) {
+    if (!isValidUuid(targetUserId) || !reason || typeof reason !== "string") {
       return ApiResponse.error(res, {
         statusCode: 400,
-        message: "targetUserId and reason are required in request body",
+        message: "targetUserId (valid UUID) and reason are required in request body",
         code: "VALIDATION_ERROR",
       });
     }
 
     await MatchService.reportUser({
       userId,
-      targetUserId,
+      targetUserId: targetUserId.trim(),
       reason,
-      description,
+      description: description ?? details,
     });
 
     return ApiResponse.success(res, {
@@ -379,6 +468,94 @@ export class MatchController {
     return ApiResponse.success(res, {
       statusCode: 200,
       message: "Swipe history reset successfully. Discovery feed is refreshed.",
+    });
+  }
+
+  /**
+   * POST /api/v1/matches/profile-view
+   * Record a profile visit and notify the profile owner in real time
+   */
+  static async recordProfileView(req: Request, res: Response): Promise<Response> {
+    const userId = await resolveUserId(req);
+    const { viewedUserId, targetUserId } = (req.body ?? {}) as {
+      viewedUserId?: unknown;
+      targetUserId?: unknown;
+    };
+    const target = viewedUserId ?? targetUserId;
+
+    if (!userId) {
+      return ApiResponse.error(res, {
+        statusCode: 401,
+        message: "Unauthorized",
+        code: "UNAUTHORIZED",
+      });
+    }
+
+    if (!isValidUuid(target)) {
+      return ApiResponse.error(res, {
+        statusCode: 400,
+        message: "viewedUserId must be a valid UUID",
+        code: "VALIDATION_ERROR",
+      });
+    }
+
+    const result = await MatchService.recordProfileView(userId, target.trim());
+
+    return ApiResponse.success(res, {
+      statusCode: 200,
+      message: "Profile view recorded successfully",
+      data: result,
+    });
+  }
+
+  /**
+   * GET /api/v1/matches/profile-viewers
+   * Retrieve list of recent users who viewed current user's profile
+   */
+  static async getProfileViewers(req: Request, res: Response): Promise<Response> {
+    const userId = await resolveUserId(req);
+
+    if (!userId) {
+      return ApiResponse.error(res, {
+        statusCode: 401,
+        message: "Unauthorized",
+        code: "UNAUTHORIZED",
+      });
+    }
+
+    const viewers = await MatchService.getProfileViewers(userId);
+
+    return ApiResponse.success(res, {
+      statusCode: 200,
+      message: "Profile viewers retrieved successfully",
+      data: viewers,
+    });
+  }
+
+  /**
+   * POST /api/v1/matches/profile-viewers/mark-seen
+   * Mark all unseen profile views as seen by the owner
+   */
+  static async markProfileViewersSeen(
+    req: Request,
+    res: Response,
+  ): Promise<Response> {
+    const userId = await resolveUserId(req);
+
+    if (!userId) {
+      return ApiResponse.error(res, {
+        statusCode: 401,
+        message: "Unauthorized",
+        code: "UNAUTHORIZED",
+      });
+    }
+
+    const updatedCount = await MatchService.markProfileViewersSeen(userId);
+
+    return ApiResponse.success(res, {
+      statusCode: 200,
+      message: "Profile viewers marked as seen",
+      data: { updatedCount },
     });
   }
 }

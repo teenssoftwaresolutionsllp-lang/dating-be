@@ -32,6 +32,7 @@ import {
   getTableColumns,
   exists,
   isNull,
+  isNotNull,
   ne,
 } from "drizzle-orm";
 import type { AppError, SwipeDirection } from "../types/index";
@@ -44,11 +45,16 @@ import {
 import { sendPushNotification } from "./notification.service";
 import { SocketService } from "./socket.service";
 import {
+  UNLIMITED_DISTANCE_KM,
   calculateDistanceKm,
+  evaluateFeedCandidateTier,
+  getDislikeCooldownMinutes,
   getOppositeGender,
-  matchesCandidatePreferences,
+  isDislikeWithinCooldown,
+  matchesStrictBaseRules,
   normalizePreferredGenders,
   normalizeReligionPreferences,
+  shuffleCandidates,
 } from "./match-preferences.rules";
 
 function formatViewerTimeAgo(date: Date | string): string {
@@ -179,9 +185,10 @@ export class MatchService {
     const safePage = Math.max(1, page);
     const safeLimit = Math.max(1, limit);
 
-    const [[viewer], [preferences], userSwipes, userBlocks] = await Promise.all([
+    const [[viewer], [preferences], userSwipes, userBlocks, incomingLikeRows, activeMatchRows] = await Promise.all([
       db
         .select({
+          profileId: profiles.id,
           gender: profiles.gender,
           latitude: locations.latitude,
           longitude: locations.longitude,
@@ -199,6 +206,7 @@ export class MatchService {
         .select({
           targetUserId: swipes.targetUserId,
           action: swipes.action,
+          updatedAt: swipes.updatedAt,
         })
         .from(swipes)
         .where(eq(swipes.userId, userId)),
@@ -209,6 +217,24 @@ export class MatchService {
         })
         .from(blocks)
         .where(or(eq(blocks.userId, userId), eq(blocks.blockedUserId, userId))),
+      db
+        .select({ userId: swipes.userId })
+        .from(swipes)
+        .where(
+          and(
+            eq(swipes.targetUserId, userId),
+            or(eq(swipes.action, "like"), eq(swipes.action, "superlike")),
+          ),
+        ),
+      db
+        .select({ user1Id: matches.user1Id, user2Id: matches.user2Id })
+        .from(matches)
+        .where(
+          and(
+            eq(matches.status, "active"),
+            or(eq(matches.user1Id, userId), eq(matches.user2Id, userId)),
+          ),
+        ),
     ]);
 
     const preferredGenders = normalizePreferredGenders(
@@ -219,16 +245,47 @@ export class MatchService {
     const blockedUserIds = userBlocks.map((b) =>
       b.userId === userId ? b.blockedUserId : b.userId,
     );
-
-    // Previously swiped profiles stay discoverable; only self and blocked users are excluded.
-    const excludedIds = Array.from(
-      new Set([userId, ...blockedUserIds]),
+    const incomingLikeUserIds = new Set(incomingLikeRows.map((row) => row.userId));
+    const activeMatchUserIds = new Set(
+      activeMatchRows.map((match) =>
+        match.user1Id === userId ? match.user2Id : match.user1Id,
+      ),
     );
 
-    // 3. Query active candidates and filter by saved match preferences (age, distance, religion, gender, verification)
+    const nowMs = Date.now();
+    const cooldownMinutes = getDislikeCooldownMinutes();
+    const activeDislikedIds: string[] = [];
+    const expiredDislikedIds = new Set<string>();
+    const positiveSwipedIds: string[] = [];
+
+    for (const swipe of userSwipes) {
+      if (swipe.action === "dislike") {
+        if (isDislikeWithinCooldown(swipe.updatedAt, nowMs, cooldownMinutes)) {
+          activeDislikedIds.push(swipe.targetUserId);
+        } else {
+          expiredDislikedIds.add(swipe.targetUserId);
+        }
+      } else if (swipe.action === "like" || swipe.action === "superlike") {
+        positiveSwipedIds.push(swipe.targetUserId);
+      }
+    }
+
+    // Strict exclusions: self, blocked users, active 1-hour dislike cooldown, positive swipes, and active matches.
+    const excludedIds = Array.from(
+      new Set([
+        userId,
+        ...blockedUserIds,
+        ...activeDislikedIds,
+        ...positiveSwipedIds,
+        ...activeMatchUserIds,
+      ]),
+    );
+
+    // 3. Query active candidates passing strict safety/quality base rules
     const rawCandidates = await db
       .select({
         id: users.id,
+        profileId: profiles.id,
         lastActiveAt: users.lastActiveAt,
         dateOfBirth: profiles.dateOfBirth,
         gender: profiles.gender,
@@ -244,6 +301,9 @@ export class MatchService {
       .where(
         and(
           eq(users.status, "active"),
+          isNotNull(profiles.name),
+          isNotNull(profiles.gender),
+          isNotNull(profiles.dateOfBirth),
           requiredGender
             ? sql`lower(trim(${profiles.gender})) = ${requiredGender}`
             : undefined,
@@ -269,8 +329,78 @@ export class MatchService {
       .orderBy(desc(users.lastActiveAt))
       .limit(500);
 
-    const eligibleCandidates = rawCandidates
-      .map((candidate) => ({
+    const [viewerInterestRecord] = viewer?.profileId
+      ? await db
+        .select({ interestIds: profileInterests.interestIds })
+        .from(profileInterests)
+        .where(eq(profileInterests.profileId, viewer.profileId))
+        .limit(1)
+      : [];
+    const relevantInterestIds = new Set([
+      ...(viewerInterestRecord?.interestIds ?? []),
+      ...(preferences?.preferredInterestIds ?? []),
+    ]);
+
+    const sharedInterestCountByProfileId = new Map<string, number>();
+    if (relevantInterestIds.size > 0 && rawCandidates.length > 0) {
+      const candidateInterestRows = await db
+        .select({
+          profileId: profileInterests.profileId,
+          interestIds: profileInterests.interestIds,
+        })
+        .from(profileInterests)
+        .where(
+          inArray(
+            profileInterests.profileId,
+            rawCandidates.map((c) => c.profileId),
+          ),
+        );
+      for (const row of candidateInterestRows) {
+        const count = (row.interestIds ?? []).filter((id) =>
+          relevantInterestIds.has(id),
+        ).length;
+        sharedInterestCountByProfileId.set(row.profileId, count);
+      }
+    }
+
+    const freshCandidates: Array<
+      (typeof rawCandidates)[number] & {
+        distanceKm: number | null;
+        tier: 1 | 2 | 3;
+        alignmentScore: number;
+        theyLikedYou: boolean;
+      }
+    > = [];
+    const expiredDislikedCandidates: typeof freshCandidates = [];
+
+    for (const candidate of rawCandidates) {
+      const theyLikedYou = incomingLikeUserIds.has(candidate.id);
+      const sharedInterestCount =
+        sharedInterestCountByProfileId.get(candidate.profileId) ?? 0;
+      const tierEvaluation = evaluateFeedCandidateTier(
+        {
+          dateOfBirth: candidate.dateOfBirth,
+          gender: candidate.gender,
+          religion: candidate.religion,
+          latitude: candidate.latitude,
+          longitude: candidate.longitude,
+          isVerified: candidate.isVerified,
+          sharedInterestCount,
+          theyLikedYou,
+        },
+        {
+          viewerGender: viewer?.gender,
+          viewerLatitude: viewer?.latitude,
+          viewerLongitude: viewer?.longitude,
+          preferences,
+        },
+      );
+
+      if (!tierEvaluation) {
+        continue;
+      }
+
+      const enriched = {
         ...candidate,
         distanceKm: calculateDistanceKm(
           viewer?.latitude,
@@ -278,16 +408,34 @@ export class MatchService {
           candidate.latitude,
           candidate.longitude,
         ),
-      }))
-      .filter((candidate) =>
-        matchesCandidatePreferences(candidate, {
-          viewerGender: viewer?.gender,
-          viewerLatitude: viewer?.latitude,
-          viewerLongitude: viewer?.longitude,
-          preferences,
-          enforceDistance: true,
-        }),
-      );
+        tier: tierEvaluation.tier,
+        alignmentScore: tierEvaluation.alignmentScore,
+        theyLikedYou,
+      };
+
+      if (expiredDislikedIds.has(candidate.id)) {
+        expiredDislikedCandidates.push(enriched);
+      } else {
+        freshCandidates.push(enriched);
+      }
+    }
+
+    freshCandidates.sort((a, b) => {
+      if (a.tier !== b.tier) return a.tier - b.tier;
+      if (a.theyLikedYou !== b.theyLikedYou) return a.theyLikedYou ? -1 : 1;
+      if (a.isVerified !== b.isVerified) return a.isVerified ? -1 : 1;
+      if (a.alignmentScore !== b.alignmentScore) {
+        return b.alignmentScore - a.alignmentScore;
+      }
+      const aTime = a.lastActiveAt ? new Date(a.lastActiveAt).getTime() : 0;
+      const bTime = b.lastActiveAt ? new Date(b.lastActiveAt).getTime() : 0;
+      return bTime - aTime;
+    });
+
+    const eligibleCandidates = [
+      ...freshCandidates,
+      ...shuffleCandidates(expiredDislikedCandidates),
+    ];
 
     const total = eligibleCandidates.length;
     const candidateUsers = eligibleCandidates.slice(
@@ -300,42 +448,6 @@ export class MatchService {
     }
 
     const candidateIds = candidateUsers.map((u) => u.id);
-    const incomingLikes = await db
-      .select({ userId: swipes.userId })
-      .from(swipes)
-      .where(
-        and(
-          inArray(swipes.userId, candidateIds),
-          eq(swipes.targetUserId, userId),
-          or(eq(swipes.action, "like"), eq(swipes.action, "superlike")),
-        ),
-      );
-    const incomingLikeUserIds = new Set(
-      incomingLikes.map((swipe) => swipe.userId),
-    );
-    const activeMatches = await db
-      .select({ user1Id: matches.user1Id, user2Id: matches.user2Id })
-      .from(matches)
-      .where(
-        and(
-          eq(matches.status, "active"),
-          or(
-            and(
-              eq(matches.user1Id, userId),
-              inArray(matches.user2Id, candidateIds),
-            ),
-            and(
-              eq(matches.user2Id, userId),
-              inArray(matches.user1Id, candidateIds),
-            ),
-          ),
-        ),
-      );
-    const activeMatchUserIds = new Set(
-      activeMatches.map((match) =>
-        match.user1Id === userId ? match.user2Id : match.user1Id,
-      ),
-    );
 
     // 4. Fetch Profiles
     const candidateProfiles = await db
@@ -1405,15 +1517,25 @@ export class MatchService {
     const blockedUserIds = userBlocks.map((b) =>
       b.userId === userId ? b.blockedUserId : b.userId,
     );
-    const previousSwipes = await db
-      .select({ targetUserId: swipes.targetUserId })
+    const previousDislikes = await db
+      .select({
+        targetUserId: swipes.targetUserId,
+        updatedAt: swipes.updatedAt,
+      })
       .from(swipes)
       .where(and(eq(swipes.userId, userId), eq(swipes.action, "dislike")));
+    const cooldownMinutes = getDislikeCooldownMinutes();
+    const nowMs = Date.now();
+    const activeDislikedIds = previousDislikes
+      .filter((swipe) =>
+        isDislikeWithinCooldown(swipe.updatedAt, nowMs, cooldownMinutes),
+      )
+      .map((swipe) => swipe.targetUserId);
     const excludedIds = Array.from(
       new Set([
         userId,
         ...blockedUserIds,
-        ...previousSwipes.map((swipe) => swipe.targetUserId),
+        ...activeDislikedIds,
       ]),
     );
     const preferredGenders = normalizePreferredGenders(
@@ -1444,6 +1566,9 @@ export class MatchService {
       .where(
         and(
           eq(users.status, "active"),
+          isNotNull(profiles.name),
+          isNotNull(profiles.gender),
+          isNotNull(profiles.dateOfBirth),
           requiredGender
             ? sql`lower(trim(${profiles.gender})) = ${requiredGender}`
             : undefined,
@@ -1471,6 +1596,8 @@ export class MatchService {
     ]);
 
     const maxDistanceKm = preferences?.maxDistanceKm ?? 50;
+    const nearYouRadiusKm =
+      maxDistanceKm >= UNLIMITED_DISTANCE_KM ? 100 : maxDistanceKm;
     const religionPreferences = normalizeReligionPreferences(
       preferences?.religionPreferences,
     );
@@ -1486,13 +1613,11 @@ export class MatchService {
         longitude,
       );
 
+    // Apply strict base rules (active, profile, gender, adult >= 18) so each section filters independently.
     const eligibleCandidates = candidateUsers.filter((candidate) =>
-      matchesCandidatePreferences(candidate, {
+      matchesStrictBaseRules(candidate, {
         viewerGender: viewer?.gender,
-        viewerLatitude: viewer?.latitude,
-        viewerLongitude: viewer?.longitude,
         preferences,
-        enforceDistance: false,
       }),
     );
 
@@ -1534,7 +1659,14 @@ export class MatchService {
         isPrimary: profilePhotos.isPrimary,
       })
       .from(profilePhotos)
-      .where(inArray(profilePhotos.userId, candidateIds))
+      .where(
+        and(
+          inArray(profilePhotos.userId, candidateIds),
+          ne(profilePhotos.moderationStatus, "rejected"),
+          ne(profilePhotos.verificationStatus, "rejected"),
+          isNull(profilePhotos.deletedAt),
+        ),
+      )
       .orderBy(
         desc(profilePhotos.isPrimary),
         asc(profilePhotos.displayOrder),
@@ -1590,7 +1722,11 @@ export class MatchService {
         });
       }
       if (religionPreferences.length > 0) {
-        scoreParts.push({ score: 1, weight: 25 });
+        const candRel = candidate.religion?.trim().toLowerCase() ?? "";
+        scoreParts.push({
+          score: candRel && religionPreferences.includes(candRel) ? 1 : 0,
+          weight: 25,
+        });
       } else if (viewer?.religion) {
         scoreParts.push({
           score:
@@ -1603,7 +1739,7 @@ export class MatchService {
       }
       if (distanceKm !== null) {
         scoreParts.push({
-          score: Math.max(0, 1 - distanceKm / maxDistanceKm),
+          score: Math.max(0, 1 - distanceKm / Math.max(1, nearYouRadiusKm)),
           weight: 25,
         });
       }
@@ -1627,6 +1763,23 @@ export class MatchService {
         ? Date.now() - new Date(candidate.lastActiveAt).getTime()
         : Number.POSITIVE_INFINITY;
       const isOnline = timeSinceActive < 30 * 60 * 1000;
+      const tierEvaluation = evaluateFeedCandidateTier(
+        {
+          dateOfBirth: candidate.dateOfBirth,
+          gender: candidate.gender,
+          religion: candidate.religion,
+          latitude: candidate.latitude,
+          longitude: candidate.longitude,
+          isVerified: candidate.isVerified,
+          sharedInterestCount: sharedInterestIds.length,
+        },
+        {
+          viewerGender: viewer?.gender,
+          viewerLatitude: viewer?.latitude,
+          viewerLongitude: viewer?.longitude,
+          preferences,
+        },
+      );
 
       return {
         id: candidate.id,
@@ -1647,6 +1800,8 @@ export class MatchService {
           .join(", "),
         timeAgo: formatTimeAgo(candidate.lastActiveAt),
         isOnline,
+        isVerified: candidate.isVerified,
+        feedTier: tierEvaluation?.tier ?? 3,
         image: userPhoto?.url || null,
         lastActiveAt: candidate.lastActiveAt,
         sharedInterestCount: sharedInterestIds.length,
@@ -1660,23 +1815,31 @@ export class MatchService {
       (right.lastActiveAt?.getTime() ?? 0) -
       (left.lastActiveAt?.getTime() ?? 0);
     const active = formattedCandidates
-      .filter((candidate) => candidate.isOnline)
+      .filter(
+        (candidate) =>
+          candidate.isOnline &&
+          (!preferences?.verifiedOnly || candidate.isVerified),
+      )
       .sort(rankByLastActive)
       .slice(0, 30);
     const nearYou = formattedCandidates
       .filter(
         (candidate) =>
           candidate.distanceKm !== null &&
-          candidate.distanceKm <= maxDistanceKm,
+          candidate.distanceKm <= nearYouRadiusKm,
       )
       .sort((left, right) => left.distanceKm! - right.distanceKm!)
       .slice(0, 30);
     const youMayLike = [...formattedCandidates]
-      .sort(
-        (left, right) =>
+      .sort((left, right) => {
+        if (left.feedTier !== right.feedTier) {
+          return left.feedTier - right.feedTier;
+        }
+        return (
           right.matchPercentage - left.matchPercentage ||
-          rankByLastActive(left, right),
-      )
+          rankByLastActive(left, right)
+        );
+      })
       .slice(0, 30);
     const similarInterest = formattedCandidates
       .filter((candidate) => candidate.sharedInterestCount > 0)
@@ -1686,16 +1849,23 @@ export class MatchService {
           rankByLastActive(left, right),
       )
       .slice(0, 30);
-    const sameReligion = viewer?.religion
-      ? formattedCandidates
-        .filter(
-          (candidate) =>
-            candidate.religion.trim().toLowerCase() ===
-            viewer.religion!.trim().toLowerCase(),
-        )
-        .sort(rankByLastActive)
-        .slice(0, 30)
-      : [];
+    const targetReligionFilters =
+      religionPreferences.length > 0
+        ? religionPreferences
+        : viewer?.religion
+          ? [viewer.religion.trim().toLowerCase()]
+          : [];
+    const sameReligion =
+      targetReligionFilters.length > 0
+        ? formattedCandidates
+          .filter((candidate) =>
+            targetReligionFilters.includes(
+              candidate.religion.trim().toLowerCase(),
+            ),
+          )
+          .sort(rankByLastActive)
+          .slice(0, 30)
+        : [];
     const recentlyActive = formattedCandidates
       .filter(
         (candidate) =>
@@ -1709,6 +1879,8 @@ export class MatchService {
       lastActiveAt: _lastActiveAt,
       sharedInterestCount: _sharedInterestCount,
       distanceKm: _distanceKm,
+      isVerified: _isVerified,
+      feedTier: _feedTier,
       ...candidate
     }: (typeof formattedCandidates)[number]) => candidate;
 
@@ -1746,10 +1918,12 @@ export class MatchService {
   }
 
   /**
-   * 12. RESET USER SWIPES (Clear swipe history to start discovery feed fresh)
+   * 12. RESET USER DISLIKES (Clear only dislike swipes to preserve Likes history)
    */
   static async resetUserSwipes(userId: string): Promise<void> {
-    await db.delete(swipes).where(eq(swipes.userId, userId));
+    await db
+      .delete(swipes)
+      .where(and(eq(swipes.userId, userId), eq(swipes.action, "dislike")));
   }
 
   /**

@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  UNLIMITED_DISTANCE_KM,
   calculateDistanceKm,
+  evaluateFeedCandidateTier,
+  isDislikeWithinCooldown,
   matchesCandidatePreferences,
+  matchesStrictBaseRules,
+  shuffleCandidates,
 } from "./services/match-preferences.rules";
 
 const dobForAge = (ageYears: number): string => {
@@ -210,4 +215,112 @@ test("respects preferredGenders and verifiedOnly preferences", () => {
     ),
     false,
   );
+});
+
+test("treats Any Where (1000+ km) as unlimited distance", () => {
+  const anywhereContext = {
+    viewerGender: "male",
+    viewerLatitude: HYDERABAD.lat,
+    viewerLongitude: HYDERABAD.lon,
+    preferences: {
+      minAge: 18,
+      maxAge: 60,
+      maxDistanceKm: UNLIMITED_DISTANCE_KM,
+    },
+  };
+
+  assert.equal(
+    matchesCandidatePreferences(
+      {
+        dateOfBirth: dobForAge(25),
+        gender: "female",
+        latitude: MUMBAI.lat,
+        longitude: MUMBAI.lon,
+      },
+      anywhereContext,
+    ),
+    true,
+  );
+});
+
+test("classifies eligible candidates into Wave 1, Wave 2, and Wave 3 while keeping base rules strict", () => {
+  const context = {
+    viewerGender: "female",
+    viewerLatitude: HYDERABAD.lat,
+    viewerLongitude: HYDERABAD.lon,
+    preferences: {
+      minAge: 22,
+      maxAge: 26,
+      maxDistanceKm: 25,
+      religionPreferences: ["Hindu"],
+    },
+  };
+
+  // Wave 1: exact match on age, distance, religion
+  const wave1 = evaluateFeedCandidateTier(
+    {
+      dateOfBirth: dobForAge(25),
+      gender: "male",
+      religion: "Hindu",
+      latitude: SECUNDERABAD.lat,
+      longitude: SECUNDERABAD.lon,
+      isVerified: true,
+    },
+    context,
+  );
+  assert.equal(wave1?.tier, 1);
+
+  // Wave 2: close match (nearby + exact age, different religion)
+  const wave2 = evaluateFeedCandidateTier(
+    {
+      dateOfBirth: dobForAge(25),
+      gender: "male",
+      religion: "Muslim",
+      latitude: SECUNDERABAD.lat,
+      longitude: SECUNDERABAD.lon,
+    },
+    context,
+  );
+  assert.equal(wave2?.tier, 2);
+
+  // Wave 3: explore fallback (far away, outside close age, different religion)
+  const wave3 = evaluateFeedCandidateTier(
+    {
+      dateOfBirth: dobForAge(35),
+      gender: "male",
+      religion: "Christian",
+      latitude: MUMBAI.lat,
+      longitude: MUMBAI.lon,
+    },
+    context,
+  );
+  assert.equal(wave3?.tier, 3);
+
+  // Strict base exclusions: wrong gender or underage (<18)
+  assert.equal(
+    matchesStrictBaseRules(
+      { dateOfBirth: dobForAge(24), gender: "female" },
+      context,
+    ),
+    false,
+  );
+  assert.equal(
+    evaluateFeedCandidateTier(
+      { dateOfBirth: dobForAge(17), gender: "male", religion: "Hindu" },
+      context,
+    ),
+    null,
+  );
+});
+
+test("enforces 1-hour dislike cooldown boundary and preserves items on shuffle", () => {
+  const now = Date.UTC(2026, 11, 8, 12, 0, 0);
+  const fiftyNineMinsAgo = new Date(now - 59 * 60 * 1000);
+  const sixtyOneMinsAgo = new Date(now - 61 * 60 * 1000);
+
+  assert.equal(isDislikeWithinCooldown(fiftyNineMinsAgo, now, 60), true);
+  assert.equal(isDislikeWithinCooldown(sixtyOneMinsAgo, now, 60), false);
+
+  const shuffled = shuffleCandidates(["a", "b", "c", "d"]);
+  assert.deepEqual([...shuffled].sort(), ["a", "b", "c", "d"]);
 });

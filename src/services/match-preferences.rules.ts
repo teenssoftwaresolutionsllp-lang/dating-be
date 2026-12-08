@@ -1,5 +1,8 @@
 import { calculateAge } from "../utils/trustScore";
 
+export const UNLIMITED_DISTANCE_KM = 1000;
+export const DEFAULT_DISLIKE_COOLDOWN_MINUTES = 60;
+
 const OPEN_FILTER_VALUES = new Set([
   "open to all",
   "any",
@@ -25,6 +28,15 @@ export interface CandidatePreferenceFields {
   latitude?: number | null;
   longitude?: number | null;
   isVerified?: boolean;
+  sharedInterestCount?: number;
+  theyLikedYou?: boolean;
+}
+
+export type FeedWaveTier = 1 | 2 | 3;
+
+export interface FeedTierEvaluation {
+  tier: FeedWaveTier;
+  alignmentScore: number;
 }
 
 export interface MatchPreferenceContext {
@@ -80,8 +92,8 @@ export function calculateDistanceKm(
   const haversine =
     Math.sin(latDelta / 2) ** 2 +
     Math.cos(toRadians(viewerLat)) *
-      Math.cos(toRadians(candidateLat)) *
-      Math.sin(lonDelta / 2) ** 2;
+    Math.cos(toRadians(candidateLat)) *
+    Math.sin(lonDelta / 2) ** 2;
 
   return 6371 * 2 * Math.atan2(Math.sqrt(haversine), Math.sqrt(1 - haversine));
 }
@@ -164,16 +176,170 @@ export function matchesCandidatePreferences(
 
   if (enforceDistance) {
     const maxDistanceKm = preferences?.maxDistanceKm ?? 50;
-    const distanceKm = calculateDistanceKm(
-      viewerLatitude,
-      viewerLongitude,
-      candidate.latitude,
-      candidate.longitude,
-    );
-    if (distanceKm !== null && distanceKm > maxDistanceKm) {
-      return false;
+    if (maxDistanceKm < UNLIMITED_DISTANCE_KM) {
+      const distanceKm = calculateDistanceKm(
+        viewerLatitude,
+        viewerLongitude,
+        candidate.latitude,
+        candidate.longitude,
+      );
+      if (distanceKm !== null && distanceKm > maxDistanceKm) {
+        return false;
+      }
     }
   }
 
   return true;
+}
+
+/**
+ * Read dislike cooldown window in minutes (defaults to 60 mins for small launch pools).
+ */
+export function getDislikeCooldownMinutes(): number {
+  const raw = Number(process.env.DISLIKE_COOLDOWN_MINUTES);
+  if (Number.isFinite(raw) && raw >= 0) {
+    return raw;
+  }
+  return DEFAULT_DISLIKE_COOLDOWN_MINUTES;
+}
+
+/**
+ * Check whether a dislike swipe is still inside its cooldown window.
+ */
+export function isDislikeWithinCooldown(
+  swipedAt: Date | string | null | undefined,
+  nowMs: number = Date.now(),
+  cooldownMinutes: number = getDislikeCooldownMinutes(),
+): boolean {
+  if (cooldownMinutes <= 0 || !swipedAt) {
+    return false;
+  }
+  const ts = swipedAt instanceof Date ? swipedAt.getTime() : new Date(swipedAt).getTime();
+  if (!Number.isFinite(ts)) {
+    return false;
+  }
+  return nowMs - ts < cooldownMinutes * 60 * 1000;
+}
+
+/**
+ * Return a new array shuffled using Fisher-Yates.
+ */
+export function shuffleCandidates<T>(items: readonly T[]): T[] {
+  const result = [...items];
+  for (let i = result.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [result[i], result[j]] = [result[j], result[i]];
+  }
+  return result;
+}
+
+/**
+ * Enforce non-negotiable base rules: valid adult age (>= 18) and matching gender preference.
+ */
+export function matchesStrictBaseRules(
+  candidate: CandidatePreferenceFields,
+  context: Pick<MatchPreferenceContext, "viewerGender" | "preferences">,
+): boolean {
+  const candidateGender = candidate.gender?.trim().toLowerCase() ?? "";
+  if (!candidateGender) {
+    return false;
+  }
+
+  const preferredGenders = normalizePreferredGenders(
+    context.preferences?.preferredGenders,
+  );
+  if (preferredGenders.size > 0) {
+    if (!preferredGenders.has(candidateGender)) {
+      return false;
+    }
+  } else {
+    const requiredGender = getOppositeGender(context.viewerGender);
+    if (requiredGender && candidateGender !== requiredGender) {
+      return false;
+    }
+  }
+
+  const age = calculateAge(candidate.dateOfBirth);
+  return age !== null && age >= 18;
+}
+
+/**
+ * Classify an eligible candidate into Wave 1 (exact match), Wave 2 (close match),
+ * or Wave 3 (explore fallback), along with an intra-tier alignment score.
+ */
+export function evaluateFeedCandidateTier(
+  candidate: CandidatePreferenceFields,
+  context: MatchPreferenceContext,
+): FeedTierEvaluation | null {
+  if (!matchesStrictBaseRules(candidate, context)) {
+    return null;
+  }
+
+  const { viewerLatitude, viewerLongitude, preferences } = context;
+  const age = calculateAge(candidate.dateOfBirth)!;
+  const minAge = preferences?.minAge ?? 18;
+  const maxAge = preferences?.maxAge ?? 60;
+  const ageExact = age >= minAge && age <= maxAge;
+  const ageClose = age >= Math.max(18, minAge - 5) && age <= maxAge + 5;
+
+  const maxDistanceKm = preferences?.maxDistanceKm ?? 50;
+  const isUnlimitedDistance = maxDistanceKm >= UNLIMITED_DISTANCE_KM;
+  const distanceKm = calculateDistanceKm(
+    viewerLatitude,
+    viewerLongitude,
+    candidate.latitude,
+    candidate.longitude,
+  );
+  const distanceExact =
+    isUnlimitedDistance || distanceKm === null || distanceKm <= maxDistanceKm;
+  const distanceClose =
+    distanceExact || (distanceKm !== null && distanceKm <= Math.max(maxDistanceKm * 3, 200));
+
+  const religionFilters = normalizeReligionPreferences(
+    preferences?.religionPreferences,
+  );
+  const candidateReligion = candidate.religion?.trim().toLowerCase() ?? "";
+  const religionExact =
+    religionFilters.length === 0 ||
+    (Boolean(candidateReligion) && religionFilters.includes(candidateReligion));
+
+  const verifiedExact = !preferences?.verifiedOnly || Boolean(candidate.isVerified);
+  const sharedInterestCount = candidate.sharedInterestCount ?? 0;
+
+  let alignmentScore = 0;
+  if (ageExact) alignmentScore += 25;
+  else if (ageClose) alignmentScore += 12;
+
+  if (distanceKm !== null) {
+    if (distanceExact) alignmentScore += 25;
+    else if (distanceClose) alignmentScore += 10;
+  }
+
+  if (religionFilters.length > 0 && religionExact) {
+    alignmentScore += 20;
+  }
+  if (verifiedExact && candidate.isVerified) {
+    alignmentScore += 15;
+  }
+  if (sharedInterestCount > 0) {
+    alignmentScore += Math.min(20, sharedInterestCount * 5);
+  }
+
+  if (ageExact && distanceExact && religionExact && verifiedExact) {
+    return { tier: 1, alignmentScore };
+  }
+
+  const hasCloseSignal =
+    ageExact ||
+    ageClose ||
+    (distanceKm !== null && (distanceExact || distanceClose)) ||
+    (religionFilters.length > 0 && religionExact) ||
+    sharedInterestCount > 0 ||
+    Boolean(candidate.theyLikedYou);
+
+  if (hasCloseSignal) {
+    return { tier: 2, alignmentScore };
+  }
+
+  return { tier: 3, alignmentScore };
 }

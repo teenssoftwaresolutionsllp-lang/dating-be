@@ -30,6 +30,17 @@ export interface CandidatePreferenceFields {
   isVerified?: boolean;
   sharedInterestCount?: number;
   theyLikedYou?: boolean;
+  foodPreference?: string | null;
+  drinking?: string | null;
+  smoking?: string | null;
+  vibes?: string[] | null;
+}
+
+export interface ViewerProfileHabits {
+  foodPreference?: string | null;
+  drinking?: string | null;
+  smoking?: string | null;
+  vibes?: string[] | null;
 }
 
 export type FeedWaveTier = 1 | 2 | 3;
@@ -43,6 +54,7 @@ export interface MatchPreferenceContext {
   viewerGender?: string | null;
   viewerLatitude?: number | null;
   viewerLongitude?: number | null;
+  viewerHabits?: ViewerProfileHabits | null;
   preferences?: MatchPreferencesInput | null;
   enforceDistance?: boolean;
 }
@@ -264,7 +276,8 @@ export function matchesStrictBaseRules(
 }
 
 /**
- * Classify an eligible candidate into Wave 1 (exact match), Wave 2 (close match),
+ * Classify an eligible candidate into Wave 1 (exact partner preferences),
+ * Wave 2 (close match including habits, vibes, lifestyle & interests),
  * or Wave 3 (explore fallback), along with an intra-tier alignment score.
  */
 export function evaluateFeedCandidateTier(
@@ -275,7 +288,7 @@ export function evaluateFeedCandidateTier(
     return null;
   }
 
-  const { viewerLatitude, viewerLongitude, preferences } = context;
+  const { viewerLatitude, viewerLongitude, viewerHabits, preferences } = context;
   const age = calculateAge(candidate.dateOfBirth)!;
   const minAge = preferences?.minAge ?? 18;
   const maxAge = preferences?.maxAge ?? 60;
@@ -306,6 +319,26 @@ export function evaluateFeedCandidateTier(
   const verifiedExact = !preferences?.verifiedOnly || Boolean(candidate.isVerified);
   const sharedInterestCount = candidate.sharedInterestCount ?? 0;
 
+  const norm = (val?: string | null) => val?.trim().toLowerCase() ?? "";
+  const sameFood =
+    Boolean(norm(viewerHabits?.foodPreference)) &&
+    norm(viewerHabits?.foodPreference) === norm(candidate.foodPreference);
+  const sameDrinking =
+    Boolean(norm(viewerHabits?.drinking)) &&
+    norm(viewerHabits?.drinking) === norm(candidate.drinking);
+  const sameSmoking =
+    Boolean(norm(viewerHabits?.smoking)) &&
+    norm(viewerHabits?.smoking) === norm(candidate.smoking);
+
+  const viewerVibesSet = new Set(
+    (viewerHabits?.vibes ?? []).map((v) => v.trim().toLowerCase()).filter(Boolean),
+  );
+  const sharedVibesCount = (candidate.vibes ?? []).filter((v) =>
+    viewerVibesSet.has(v.trim().toLowerCase()),
+  ).length;
+  const hasHabitOrVibeMatch =
+    sameFood || sameDrinking || sameSmoking || sharedVibesCount > 0;
+
   let alignmentScore = 0;
   if (ageExact) alignmentScore += 25;
   else if (ageClose) alignmentScore += 12;
@@ -318,11 +351,14 @@ export function evaluateFeedCandidateTier(
   if (religionFilters.length > 0 && religionExact) {
     alignmentScore += 20;
   }
-  if (verifiedExact && candidate.isVerified) {
-    alignmentScore += 15;
-  }
   if (sharedInterestCount > 0) {
     alignmentScore += Math.min(20, sharedInterestCount * 5);
+  }
+  if (sameFood) alignmentScore += 8;
+  if (sameDrinking) alignmentScore += 8;
+  if (sameSmoking) alignmentScore += 8;
+  if (sharedVibesCount > 0) {
+    alignmentScore += Math.min(18, sharedVibesCount * 6);
   }
 
   if (ageExact && distanceExact && religionExact && verifiedExact) {
@@ -335,7 +371,7 @@ export function evaluateFeedCandidateTier(
     (distanceKm !== null && (distanceExact || distanceClose)) ||
     (religionFilters.length > 0 && religionExact) ||
     sharedInterestCount > 0 ||
-    Boolean(candidate.theyLikedYou);
+    hasHabitOrVibeMatch;
 
   if (hasCloseSignal) {
     return { tier: 2, alignmentScore };

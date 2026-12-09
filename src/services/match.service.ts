@@ -185,11 +185,15 @@ export class MatchService {
     const safePage = Math.max(1, page);
     const safeLimit = Math.max(1, limit);
 
-    const [[viewer], [preferences], userSwipes, userBlocks, incomingLikeRows, activeMatchRows] = await Promise.all([
+    const [[viewer], [preferences], userSwipes, userBlocks, activeMatchRows] = await Promise.all([
       db
         .select({
           profileId: profiles.id,
           gender: profiles.gender,
+          foodPreference: profiles.foodPreference,
+          drinking: profiles.drinking,
+          smoking: profiles.smoking,
+          vibes: profiles.vibes,
           latitude: locations.latitude,
           longitude: locations.longitude,
         })
@@ -218,15 +222,6 @@ export class MatchService {
         .from(blocks)
         .where(or(eq(blocks.userId, userId), eq(blocks.blockedUserId, userId))),
       db
-        .select({ userId: swipes.userId })
-        .from(swipes)
-        .where(
-          and(
-            eq(swipes.targetUserId, userId),
-            or(eq(swipes.action, "like"), eq(swipes.action, "superlike")),
-          ),
-        ),
-      db
         .select({ user1Id: matches.user1Id, user2Id: matches.user2Id })
         .from(matches)
         .where(
@@ -245,7 +240,6 @@ export class MatchService {
     const blockedUserIds = userBlocks.map((b) =>
       b.userId === userId ? b.blockedUserId : b.userId,
     );
-    const incomingLikeUserIds = new Set(incomingLikeRows.map((row) => row.userId));
     const activeMatchUserIds = new Set(
       activeMatchRows.map((match) =>
         match.user1Id === userId ? match.user2Id : match.user1Id,
@@ -256,7 +250,7 @@ export class MatchService {
     const cooldownMinutes = getDislikeCooldownMinutes();
     const activeDislikedIds: string[] = [];
     const expiredDislikedIds = new Set<string>();
-    const positiveSwipedIds: string[] = [];
+    const positiveSwipedIds = new Set<string>();
 
     for (const swipe of userSwipes) {
       if (swipe.action === "dislike") {
@@ -266,22 +260,20 @@ export class MatchService {
           expiredDislikedIds.add(swipe.targetUserId);
         }
       } else if (swipe.action === "like" || swipe.action === "superlike") {
-        positiveSwipedIds.push(swipe.targetUserId);
+        positiveSwipedIds.add(swipe.targetUserId);
       }
     }
 
-    // Strict exclusions: self, blocked users, active 1-hour dislike cooldown, positive swipes, and active matches.
+    // Liked and matched profiles stay discoverable; only self, blocks, and active 1-hour dislikes are excluded.
     const excludedIds = Array.from(
       new Set([
         userId,
         ...blockedUserIds,
         ...activeDislikedIds,
-        ...positiveSwipedIds,
-        ...activeMatchUserIds,
       ]),
     );
 
-    // 3. Query active candidates passing strict safety/quality base rules
+    // 3. Query active candidates passing strict safety, KYC, and completed onboarding base rules
     const rawCandidates = await db
       .select({
         id: users.id,
@@ -290,6 +282,10 @@ export class MatchService {
         dateOfBirth: profiles.dateOfBirth,
         gender: profiles.gender,
         religion: profiles.religion,
+        foodPreference: profiles.foodPreference,
+        drinking: profiles.drinking,
+        smoking: profiles.smoking,
+        vibes: profiles.vibes,
         latitude: locations.latitude,
         longitude: locations.longitude,
         isVerified: sql<boolean>`coalesce(${kycVerifications.status} = 'verified', false)`,
@@ -304,6 +300,13 @@ export class MatchService {
           isNotNull(profiles.name),
           isNotNull(profiles.gender),
           isNotNull(profiles.dateOfBirth),
+          isNotNull(profiles.locationId),
+          isNotNull(profiles.relationshipStatus),
+          isNotNull(profiles.foodPreference),
+          isNotNull(profiles.drinking),
+          isNotNull(profiles.smoking),
+          isNotNull(profiles.vibes),
+          eq(kycVerifications.status, "verified"),
           requiredGender
             ? sql`lower(trim(${profiles.gender})) = ${requiredGender}`
             : undefined,
@@ -368,13 +371,11 @@ export class MatchService {
         distanceKm: number | null;
         tier: 1 | 2 | 3;
         alignmentScore: number;
-        theyLikedYou: boolean;
       }
     > = [];
-    const expiredDislikedCandidates: typeof freshCandidates = [];
+    const returningMixCandidates: typeof freshCandidates = [];
 
     for (const candidate of rawCandidates) {
-      const theyLikedYou = incomingLikeUserIds.has(candidate.id);
       const sharedInterestCount =
         sharedInterestCountByProfileId.get(candidate.profileId) ?? 0;
       const tierEvaluation = evaluateFeedCandidateTier(
@@ -386,12 +387,23 @@ export class MatchService {
           longitude: candidate.longitude,
           isVerified: candidate.isVerified,
           sharedInterestCount,
-          theyLikedYou,
+          foodPreference: candidate.foodPreference,
+          drinking: candidate.drinking,
+          smoking: candidate.smoking,
+          vibes: candidate.vibes,
         },
         {
           viewerGender: viewer?.gender,
           viewerLatitude: viewer?.latitude,
           viewerLongitude: viewer?.longitude,
+          viewerHabits: viewer
+            ? {
+                foodPreference: viewer.foodPreference,
+                drinking: viewer.drinking,
+                smoking: viewer.smoking,
+                vibes: viewer.vibes,
+              }
+            : null,
           preferences,
         },
       );
@@ -410,11 +422,15 @@ export class MatchService {
         ),
         tier: tierEvaluation.tier,
         alignmentScore: tierEvaluation.alignmentScore,
-        theyLikedYou,
       };
 
-      if (expiredDislikedIds.has(candidate.id)) {
-        expiredDislikedCandidates.push(enriched);
+      const isReturningProfile =
+        expiredDislikedIds.has(candidate.id) ||
+        positiveSwipedIds.has(candidate.id) ||
+        activeMatchUserIds.has(candidate.id);
+
+      if (isReturningProfile) {
+        returningMixCandidates.push(enriched);
       } else {
         freshCandidates.push(enriched);
       }
@@ -422,8 +438,6 @@ export class MatchService {
 
     freshCandidates.sort((a, b) => {
       if (a.tier !== b.tier) return a.tier - b.tier;
-      if (a.theyLikedYou !== b.theyLikedYou) return a.theyLikedYou ? -1 : 1;
-      if (a.isVerified !== b.isVerified) return a.isVerified ? -1 : 1;
       if (a.alignmentScore !== b.alignmentScore) {
         return b.alignmentScore - a.alignmentScore;
       }
@@ -434,7 +448,7 @@ export class MatchService {
 
     const eligibleCandidates = [
       ...freshCandidates,
-      ...shuffleCandidates(expiredDislikedCandidates),
+      ...shuffleCandidates(returningMixCandidates),
     ];
 
     const total = eligibleCandidates.length;
@@ -570,17 +584,12 @@ export class MatchService {
         isKycVerified,
       });
 
-      const alreadyLiked = userSwipes.some(
-        (swipe) =>
-          swipe.targetUserId === u.id &&
-          (swipe.action === "like" || swipe.action === "superlike"),
-      );
-      const theyLikedYou = incomingLikeUserIds.has(u.id);
+      const alreadyLiked = positiveSwipedIds.has(u.id);
 
       return {
         userId: u.id,
         alreadyLiked,
-        theyLikedYou,
+        theyLikedYou: false,
         isMatched: activeMatchUserIds.has(u.id),
         name: prof?.name || null,
         age: calculateAge(prof?.dateOfBirth),
@@ -1918,11 +1927,16 @@ export class MatchService {
   }
 
   /**
-   * 12. RESET USER DISLIKES (Clear only dislike swipes to preserve Likes history)
+   * 12. RESET USER DISLIKES (Expire dislike cooldowns so dislikes join returning mix while new users stay first)
    */
   static async resetUserSwipes(userId: string): Promise<void> {
+    const cooldownMinutes = getDislikeCooldownMinutes();
+    const expiredAt = new Date(
+      Date.now() - (Math.max(cooldownMinutes, 60) + 5) * 60 * 1000,
+    );
     await db
-      .delete(swipes)
+      .update(swipes)
+      .set({ updatedAt: expiredAt })
       .where(and(eq(swipes.userId, userId), eq(swipes.action, "dislike")));
   }
 

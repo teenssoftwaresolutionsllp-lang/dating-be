@@ -324,3 +324,57 @@ test("enforces 1-hour dislike cooldown boundary and preserves items on shuffle",
   const shuffled = shuffleCandidates(["a", "b", "c", "d"]);
   assert.deepEqual([...shuffled].sort(), ["a", "b", "c", "d"]);
 });
+
+test("matches Wave 2 on shared habits and vibes even when partner preferences differ", () => {
+  const context = {
+    viewerGender: "female",
+    viewerLatitude: HYDERABAD.lat,
+    viewerLongitude: HYDERABAD.lon,
+    viewerHabits: {
+      foodPreference: "Vegetarian",
+      drinking: "Never",
+      smoking: "No",
+      vibes: ["Caring", "Deep Talks"],
+    },
+    preferences: {
+      minAge: 22,
+      maxAge: 26,
+      maxDistanceKm: 25,
+      religionPreferences: ["Hindu"],
+    },
+  };
+
+  // Far city, older age, different religion — still Wave 2 because habits & vibes match
+  const closeByHabits = evaluateFeedCandidateTier(
+    {
+      dateOfBirth: dobForAge(35),
+      gender: "male",
+      religion: "Christian",
+      latitude: MUMBAI.lat,
+      longitude: MUMBAI.lon,
+      foodPreference: "Vegetarian",
+      drinking: "Never",
+      smoking: "No",
+      vibes: ["Caring", "Adventurous"],
+    },
+    context,
+  );
+  assert.equal(closeByHabits?.tier, 2);
+
+  // Far city, older age, different religion, zero habit/vibe match -> Wave 3 fallback
+  const noHabitsMatch = evaluateFeedCandidateTier(
+    {
+      dateOfBirth: dobForAge(35),
+      gender: "male",
+      religion: "Christian",
+      latitude: MUMBAI.lat,
+      longitude: MUMBAI.lon,
+      foodPreference: "Non-Vegetarian",
+      drinking: "Frequently",
+      smoking: "Regularly",
+      vibes: ["Classy"],
+    },
+    context,
+  );
+  assert.equal(noHabitsMatch?.tier, 3);
+});

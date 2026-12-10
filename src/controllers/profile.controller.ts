@@ -327,6 +327,7 @@ export class ProfileController {
       req.file
         ? { buffer: req.file.buffer, originalName: req.file.originalname }
         : undefined,
+      userId,
     );
 
     return ApiResponse.success(res, {

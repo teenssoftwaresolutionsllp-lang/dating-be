@@ -1,18 +1,33 @@
 import { z } from "zod";
+import { isAtLeastAge, parseCalendarDate } from "../utils/trustScore";
 
 const dateOfBirthSchema = z
   .string()
-  .refine((value) => !Number.isNaN(Date.parse(value)), {
+  .refine((value) => parseCalendarDate(value) !== null, {
     message: "Invalid date of birth",
   })
-  .refine((value) => new Date(value).getTime() <= Date.now(), {
+  .refine((value) => {
+    const parts = parseCalendarDate(value);
+    if (!parts) return false;
+    const today = new Date();
+    const todayTuple = [today.getFullYear(), today.getMonth() + 1, today.getDate()];
+    const dobTuple = [parts.year, parts.month, parts.day];
+    for (let i = 0; i < 3; i += 1) {
+      if (dobTuple[i] < todayTuple[i]) return true;
+      if (dobTuple[i] > todayTuple[i]) return false;
+    }
+    return true;
+  }, {
     message: "Date of birth cannot be in the future",
   })
+  .refine((value) => isAtLeastAge(value, 18), {
+    message: "This app is restricted for you. You must be 18 years or older to use Crushzo.",
+  })
   .transform((value) => {
-    const d = new Date(value);
-    const yyyy = d.getFullYear();
-    const mm = String(d.getMonth() + 1).padStart(2, "0");
-    const dd = String(d.getDate()).padStart(2, "0");
+    const parts = parseCalendarDate(value)!;
+    const yyyy = parts.year;
+    const mm = String(parts.month).padStart(2, "0");
+    const dd = String(parts.day).padStart(2, "0");
     return `${yyyy}-${mm}-${dd}`;
   });
 

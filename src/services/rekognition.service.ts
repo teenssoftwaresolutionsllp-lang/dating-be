@@ -5,6 +5,11 @@ import {
   DetectLabelsCommand,
   DetectFacesCommand,
 } from "@aws-sdk/client-rekognition";
+import {
+  formatDisplayDob,
+  isAtLeastAge,
+  parseCalendarDate,
+} from "../utils/trustScore";
 
 export interface FaceComparisonResult {
   isMatch: boolean;
@@ -57,8 +62,230 @@ export interface SelfieAnalysisResult {
 export interface DocumentAnalysisResult {
   valid: boolean;
   detectedType?: DocumentTextCheckResult["detectedType"];
+  detectedDob?: string;
   error?: string;
   code?: string;
+}
+
+export interface DocumentDobVerificationResult {
+  valid: boolean;
+  detectedDob?: string;
+  detectedYob?: number;
+  code?: "UNDERAGE_RESTRICTED" | "KYC_DOB_MISMATCH" | "KYC_DOB_UNREADABLE";
+  error?: string;
+}
+
+const MONTH_NAME_MAP: Record<string, number> = {
+  jan: 1,
+  january: 1,
+  feb: 2,
+  february: 2,
+  mar: 3,
+  march: 3,
+  apr: 4,
+  april: 4,
+  may: 5,
+  jun: 6,
+  june: 6,
+  jul: 7,
+  july: 7,
+  aug: 8,
+  august: 8,
+  sep: 9,
+  sept: 9,
+  september: 9,
+  oct: 10,
+  october: 10,
+  nov: 11,
+  november: 11,
+  dec: 12,
+  december: 12,
+};
+
+function toNormalizedCalendarIso(
+  year: number,
+  month: number,
+  day: number,
+  referenceDate: Date,
+): string | null {
+  if (year < 1920 || year > referenceDate.getFullYear()) return null;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const iso = `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+  return parseCalendarDate(iso) ? iso : null;
+}
+
+/**
+ * Extract and verify the Government ID Date of Birth against the profile DOB and 18+ age requirement.
+ */
+export function verifyDocumentDobFromText(
+  rawText: string,
+  expectedDob?: string | null,
+  referenceDate: Date = new Date(),
+): DocumentDobVerificationResult {
+  const normalizedText = rawText.toLowerCase();
+  const explicitDobCandidates: string[] = [];
+  const neutralDateCandidates: string[] = [];
+
+  const DOB_CONTEXT_REGEX =
+    /(?:dob|d\.o\.b|date\s*of\s*birth|birth|yob|जन्म|పుట్టిన)/i;
+  const NON_DOB_CONTEXT_REGEX =
+    /(?:issue|issued|valid|validity|expiry|expires|exp\b|download|printed|print\b|enrol|enrollment|updated)/i;
+
+  const pushMatch = (iso: string | null, matchIndex: number) => {
+    if (!iso) return;
+    const windowStart = Math.max(0, matchIndex - 45);
+    const contextBefore = normalizedText.slice(windowStart, matchIndex);
+    // Use the closest label cue in the preceding window
+    const dobMatches = [...contextBefore.matchAll(new RegExp(DOB_CONTEXT_REGEX.source, "gi"))];
+    const nonDobMatches = [...contextBefore.matchAll(new RegExp(NON_DOB_CONTEXT_REGEX.source, "gi"))];
+    const lastDobIdx = dobMatches.length ? (dobMatches[dobMatches.length - 1].index ?? -1) : -1;
+    const lastNonDobIdx = nonDobMatches.length ? (nonDobMatches[nonDobMatches.length - 1].index ?? -1) : -1;
+
+    if (lastNonDobIdx > lastDobIdx) {
+      return;
+    }
+    if (lastDobIdx >= 0) {
+      if (!explicitDobCandidates.includes(iso)) explicitDobCandidates.push(iso);
+    } else if (!neutralDateCandidates.includes(iso)) {
+      neutralDateCandidates.push(iso);
+    }
+  };
+
+  // Pattern 1: DD/MM/YYYY, DD-MM-YYYY, DD.MM.YYYY
+  const dmyRegex = /\b(\d{1,2})\s*[\/\-.]\s*(\d{1,2})\s*[\/\-.]\s*((?:19|20)\d{2})\b/g;
+  for (const m of normalizedText.matchAll(dmyRegex)) {
+    const day = Number.parseInt(m[1], 10);
+    const month = Number.parseInt(m[2], 10);
+    const year = Number.parseInt(m[3], 10);
+    pushMatch(toNormalizedCalendarIso(year, month, day, referenceDate), m.index ?? 0);
+  }
+
+  // Pattern 2: YYYY-MM-DD or YYYY/MM/DD
+  const ymdRegex = /\b((?:19|20)\d{2})\s*[\/\-.]\s*(\d{1,2})\s*[\/\-.]\s*(\d{1,2})\b/g;
+  for (const m of normalizedText.matchAll(ymdRegex)) {
+    const year = Number.parseInt(m[1], 10);
+    const month = Number.parseInt(m[2], 10);
+    const day = Number.parseInt(m[3], 10);
+    pushMatch(toNormalizedCalendarIso(year, month, day, referenceDate), m.index ?? 0);
+  }
+
+  // Pattern 3: DD MMM YYYY (e.g., 15 JUN 2000, 15-Jun-2000)
+  const namedMonthRegex =
+    /\b(\d{1,2})[\s\-\/]+(jan|january|feb|february|mar|march|apr|april|may|jun|june|jul|july|aug|august|sep|sept|september|oct|october|nov|november|dec|december)[\s\-\/,]+((?:19|20)\d{2})\b/gi;
+  for (const m of normalizedText.matchAll(namedMonthRegex)) {
+    const day = Number.parseInt(m[1], 10);
+    const month = MONTH_NAME_MAP[m[2].toLowerCase()] ?? 0;
+    const year = Number.parseInt(m[3], 10);
+    pushMatch(toNormalizedCalendarIso(year, month, day, referenceDate), m.index ?? 0);
+  }
+
+  const dobPool =
+    explicitDobCandidates.length > 0 ? explicitDobCandidates : neutralDateCandidates;
+
+  const expectedParts = parseCalendarDate(expectedDob);
+  const expectedIso = expectedParts
+    ? `${expectedParts.year}-${String(expectedParts.month).padStart(2, "0")}-${String(expectedParts.day).padStart(2, "0")}`
+    : null;
+
+  if (dobPool.length > 0) {
+    // Reject immediately if the matched/primary ID DOB is under 18
+    const matchedDocDob = expectedIso && dobPool.includes(expectedIso) ? expectedIso : null;
+    if (matchedDocDob && !isAtLeastAge(matchedDocDob, 18, referenceDate)) {
+      return {
+        valid: false,
+        detectedDob: matchedDocDob,
+        code: "UNDERAGE_RESTRICTED",
+        error:
+          "This app is restricted for you. You must be 18 years or older to use Crushzo.",
+      };
+    }
+
+    if (!matchedDocDob) {
+      const firstDocDob = dobPool[0];
+      if (!isAtLeastAge(firstDocDob, 18, referenceDate) && explicitDobCandidates.length > 0) {
+        return {
+          valid: false,
+          detectedDob: firstDocDob,
+          code: "UNDERAGE_RESTRICTED",
+          error:
+            "This app is restricted for you. You must be 18 years or older to use Crushzo.",
+        };
+      }
+      if (dobPool.length === 1 && !isAtLeastAge(firstDocDob, 18, referenceDate)) {
+        return {
+          valid: false,
+          detectedDob: firstDocDob,
+          code: "UNDERAGE_RESTRICTED",
+          error:
+            "This app is restricted for you. You must be 18 years or older to use Crushzo.",
+        };
+      }
+      if (expectedIso) {
+        return {
+          valid: false,
+          detectedDob: firstDocDob,
+          code: "KYC_DOB_MISMATCH",
+          error: `Date of birth mismatch: Your profile date of birth (${formatDisplayDob(expectedIso)}) does not match the date of birth on your Government ID (${formatDisplayDob(firstDocDob)}). Please enter the exact date of birth shown on your Government ID or upload the correct Government ID.`,
+        };
+      }
+    }
+
+    const verifiedDob = matchedDocDob || dobPool[0];
+    if (!isAtLeastAge(verifiedDob, 18, referenceDate)) {
+      return {
+        valid: false,
+        detectedDob: verifiedDob,
+        code: "UNDERAGE_RESTRICTED",
+        error:
+          "This app is restricted for you. You must be 18 years or older to use Crushzo.",
+      };
+    }
+
+    return { valid: true, detectedDob: verifiedDob };
+  }
+
+  // Fallback for older Aadhaar cards showing only Year of Birth (YOB)
+  const yobMatch = /\b(?:year\s*of\s*birth|yob)\s*[:\-]?\s*((?:19|20)\d{2})\b/i.exec(
+    normalizedText,
+  );
+  if (yobMatch) {
+    const docYob = Number.parseInt(yobMatch[1], 10);
+    const maxAllowedYobFor18 = referenceDate.getFullYear() - 18;
+    if (docYob > maxAllowedYobFor18) {
+      return {
+        valid: false,
+        detectedYob: docYob,
+        code: "UNDERAGE_RESTRICTED",
+        error:
+          "This app is restricted for you. You must be 18 years or older to use Crushzo.",
+      };
+    }
+    if (expectedParts && expectedParts.year !== docYob) {
+      return {
+        valid: false,
+        detectedYob: docYob,
+        code: "KYC_DOB_MISMATCH",
+        error: `Date of birth mismatch: Your profile birth year (${expectedParts.year}) does not match the Year of Birth on your Government ID (${docYob}). Please enter the exact date of birth shown on your Government ID or upload the correct Government ID.`,
+      };
+    }
+    if (expectedIso && !isAtLeastAge(expectedIso, 18, referenceDate)) {
+      return {
+        valid: false,
+        detectedYob: docYob,
+        code: "UNDERAGE_RESTRICTED",
+        error:
+          "This app is restricted for you. You must be 18 years or older to use Crushzo.",
+      };
+    }
+    return { valid: true, detectedYob: docYob };
+  }
+
+  return {
+    valid: false,
+    code: "KYC_DOB_UNREADABLE",
+    error:
+      "Unable to read the Date of Birth from your Government ID. Please upload a clear, well-lit photo where your full Date of Birth is visible.",
+  };
 }
 
 const AI_KEYWORDS = [
@@ -607,6 +834,7 @@ export class RekognitionService {
     documentBuffer: Buffer,
     expectedType: string,
     expectedGender?: string,
+    expectedDob?: string | null,
   ): Promise<DocumentAnalysisResult> {
     if (this.hasAiMetadataKeyword(documentBuffer)) {
       return {
@@ -649,8 +877,9 @@ export class RekognitionService {
       }
 
       const textLines = (textRes.TextDetections || [])
+        .filter((t) => !t.Type || t.Type === "LINE")
         .map((t) => (t.DetectedText || "").toLowerCase())
-        .join(" ");
+        .join(" \n ");
 
       const docCheck = this.evaluateDocumentText(textLines, expectedType);
       if (!docCheck.isValidDocument) {
@@ -676,7 +905,22 @@ export class RekognitionService {
         }
       }
 
-      return { valid: true, detectedType: docCheck.detectedType };
+      const dobCheck = verifyDocumentDobFromText(textLines, expectedDob);
+      if (!dobCheck.valid) {
+        return {
+          valid: false,
+          detectedType: docCheck.detectedType,
+          detectedDob: dobCheck.detectedDob,
+          code: dobCheck.code,
+          error: dobCheck.error,
+        };
+      }
+
+      return {
+        valid: true,
+        detectedType: docCheck.detectedType,
+        detectedDob: dobCheck.detectedDob,
+      };
     } catch (err: any) {
       console.warn(
         "⚠️ [AWS Rekognition] Document analysis error:",

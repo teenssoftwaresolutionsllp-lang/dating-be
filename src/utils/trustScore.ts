@@ -106,21 +106,87 @@ export function formatHeightToFeet(heightCm?: number | null): string | null {
   return `${feet}.${inches} fts`;
 }
 
+export interface CalendarDateParts {
+  year: number;
+  month: number; // 1-12
+  day: number; // 1-31
+}
+
 /**
- * Calculate age from date of birth string (YYYY-MM-DD)
+ * Parse a YYYY-MM-DD (or ISO prefix) date string into calendar parts without UTC shift.
  */
-export function calculateAge(dobString?: string | null): number | null {
-  if (!dobString) return null;
-  const dob = new Date(dobString);
-  if (isNaN(dob.getTime())) return null;
+export function parseCalendarDate(dobString?: string | null): CalendarDateParts | null {
+  if (!dobString || typeof dobString !== "string") return null;
+  const isoPart = dobString.trim().split("T")[0];
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoPart);
+  if (!match) {
+    const fallback = new Date(dobString);
+    if (Number.isNaN(fallback.getTime())) return null;
+    return {
+      year: fallback.getFullYear(),
+      month: fallback.getMonth() + 1,
+      day: fallback.getDate(),
+    };
+  }
 
-  const today = new Date();
-  let age = today.getFullYear() - dob.getFullYear();
-  const monthDiff = today.getMonth() - dob.getMonth();
+  const year = Number.parseInt(match[1], 10);
+  const month = Number.parseInt(match[2], 10);
+  const day = Number.parseInt(match[3], 10);
+  if (month < 1 || month > 12 || day < 1 || day > 31) {
+    return null;
+  }
 
-  if (monthDiff < 0 || (monthDiff === 0 && today.getDate() < dob.getDate())) {
+  const verify = new Date(year, month - 1, day);
+  if (
+    verify.getFullYear() !== year ||
+    verify.getMonth() + 1 !== month ||
+    verify.getDate() !== day
+  ) {
+    return null;
+  }
+
+  return { year, month, day };
+}
+
+/**
+ * Format a YYYY-MM-DD string as DD/MM/YYYY for user-facing error messages.
+ */
+export function formatDisplayDob(dobString?: string | null): string {
+  const parts = parseCalendarDate(dobString);
+  if (!parts) return dobString || "";
+  return `${String(parts.day).padStart(2, "0")}/${String(parts.month).padStart(2, "0")}/${parts.year}`;
+}
+
+/**
+ * Calculate age in full years from date of birth string (YYYY-MM-DD), including exact 18th birthday today.
+ */
+export function calculateAge(
+  dobString?: string | null,
+  referenceDate: Date = new Date(),
+): number | null {
+  const dob = parseCalendarDate(dobString);
+  if (!dob) return null;
+
+  const refYear = referenceDate.getFullYear();
+  const refMonth = referenceDate.getMonth() + 1;
+  const refDay = referenceDate.getDate();
+
+  let age = refYear - dob.year;
+  if (refMonth < dob.month || (refMonth === dob.month && refDay < dob.day)) {
     age--;
   }
 
   return age;
+}
+
+/**
+ * Return true when the user is at least minAge years old (e.g. >= 18 inclusive).
+ */
+export function isAtLeastAge(
+  dobString?: string | null,
+  minAge: number = 18,
+  referenceDate: Date = new Date(),
+): boolean {
+  const age = calculateAge(dobString, referenceDate);
+  return age !== null && age >= minAge;
 }

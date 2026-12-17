@@ -17,6 +17,15 @@ import { sendCallPushNotification } from "../services/notification.service";
 import { SocketService } from "../services/socket.service";
 import ApiResponse from "../utils/response";
 
+function userIdToAgoraUid(userId: string, salt: number = 0): number {
+  let hash = (2166136261 ^ salt) >>> 0;
+  for (let i = 0; i < userId.length; i += 1) {
+    hash ^= userId.charCodeAt(i);
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  return (hash % 2000000000) + 1;
+}
+
 export class CallController {
   /**
    * Helper: Synchronize call status/event to conversation messages
@@ -305,9 +314,9 @@ export class CallController {
         .limit(1)
     )[0];
 
-    // Generate unique channel name and numeric UID for caller
+    // Generate unique channel name and non-colliding numeric UID for caller
     const channelName = `call_${uuidv4().replace(/-/g, "").slice(0, 20)}`;
-    const callerNumericUid = Math.floor(Math.random() * 900000) + 100000;
+    const callerNumericUid = userIdToAgoraUid(callerId, 1);
 
     // Generate Agora RTC Token for Caller
     const token = AgoraService.generateRtcToken(channelName, callerNumericUid);
@@ -387,6 +396,7 @@ export class CallController {
         token,
         uid: callerNumericUid,
         callType,
+        receiverId,
         isReceiverOnline,
         receiverName: receiverProfile?.name || "Match",
         receiverAvatar: receiverPhoto?.url || fallbackReceiverPhoto?.url || null,
@@ -574,8 +584,12 @@ export class CallController {
       });
     }
 
-    // Generate Agora RTC Token for Callee
-    const calleeNumericUid = Math.floor(Math.random() * 900000) + 100000;
+    // Generate Agora RTC Token for Callee (guaranteed distinct from caller UID)
+    const callerNumericUid = userIdToAgoraUid(callRecord.callerId, 1);
+    let calleeNumericUid = userIdToAgoraUid(userId, 2);
+    if (calleeNumericUid === callerNumericUid) {
+      calleeNumericUid = (calleeNumericUid % 2000000000) + 1;
+    }
     const token = AgoraService.generateRtcToken(
       callRecord.channelName,
       calleeNumericUid
@@ -601,6 +615,7 @@ export class CallController {
         token,
         uid: calleeNumericUid,
         callType: callRecord.callType,
+        callerId: callRecord.callerId,
       },
     });
   }

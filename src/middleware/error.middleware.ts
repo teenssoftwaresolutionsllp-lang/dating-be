@@ -45,12 +45,26 @@ export const errorHandler: ErrorRequestHandler = (
     (res.statusCode !== 200 && res.statusCode !== 201 ? res.statusCode : 500);
   const message = err.message || "An unexpected error occurred on the server";
 
+  const extraDetails: Record<string, unknown> = {};
+  if (typeof err.remainingSeconds === "number") {
+    extraDetails.remainingSeconds = err.remainingSeconds;
+  }
+  if (typeof err.remainingAttempts === "number") {
+    extraDetails.remainingAttempts = err.remainingAttempts;
+  }
+
+  const resolvedErrors =
+    err.errors ||
+    (Object.keys(extraDetails).length > 0
+      ? extraDetails
+      : process.env.NODE_ENV === "development"
+        ? err.stack
+        : undefined);
+
   return ApiResponse.error(res, {
     statusCode,
     message,
     code: err.code || "INTERNAL_ERROR",
-    errors:
-      err.errors ||
-      (process.env.NODE_ENV === "development" ? err.stack : undefined),
+    errors: resolvedErrors,
   });
 };

@@ -56,7 +56,7 @@ export const handlePhotoUploadError = (
   if (error instanceof multer.MulterError) {
     const message =
       error.code === "LIMIT_FILE_SIZE"
-        ? "Profile photo must be 5 MB or smaller"
+        ? "Profile photo must be 10 MB or smaller"
         : "Invalid profile photo upload";
 
     return ApiResponse.error(res, {

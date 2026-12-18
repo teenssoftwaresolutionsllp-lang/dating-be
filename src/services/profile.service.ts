@@ -19,6 +19,7 @@ import {
   RekognitionService,
   type SelfieAnalysisResult,
 } from "./rekognition.service";
+import AiImageDetectionService from "./ai-image-detection.service";
 
 export const ONBOARDING_STEPS = [
   "set-profile",
@@ -197,16 +198,14 @@ class ProfileService {
     }
   }
 
-  private async validatePhotoCandidate(
-    file: Express.Multer.File,
+  private async verifyPhotoAuthenticityAndSafety(
+    userId: string,
+    buffer: Buffer,
+    originalName: string,
     isPrimary: boolean,
     selfieBuffer?: Buffer,
-  ): Promise<void> {
-    const validation = validateProfilePhoto(
-      file.buffer,
-      file.originalname,
-      isPrimary,
-    );
+  ) {
+    const validation = validateProfilePhoto(buffer, originalName, isPrimary);
     if (!validation.isValid) {
       const error = new Error(
         validation.error || "Invalid profile photo",
@@ -216,22 +215,79 @@ class ProfileService {
       throw error;
     }
 
-    const [aiCheck] = await Promise.all([
-      RekognitionService.detectAiOrSyntheticImage(file.buffer),
+    if (AiImageDetectionService.isBufferValidated(userId, isPrimary, buffer)) {
+      return validation;
+    }
+
+    // Layer 1 (Free, instant): Reject known AI generator / AI editor metadata before cloud calls
+    const metadataCheck = AiImageDetectionService.scanMetadataForAiMarkers(buffer);
+    if (metadataCheck.rejected) {
+      const error = new Error(
+        metadataCheck.reason ||
+        "AI-generated or AI-edited photos are not supported. Please upload a real, unedited photo.",
+      ) as AppError;
+      error.statusCode = 400;
+      error.code = metadataCheck.code || "AI_GENERATED_IMAGE_NOT_SUPPORTED";
+      throw error;
+    }
+
+    // Layers 2 & 3: Pixel AI/Deepfake check + AWS Cartoon/Moderation + Slot 0 KYC Face Match
+    const [pixelAiCheck, syntheticCheck, moderationCheck] = await Promise.all([
+      AiImageDetectionService.detectAiPixelsAndEdits(buffer, originalName),
+      RekognitionService.detectAiOrSyntheticImage(buffer),
+      RekognitionService.detectModerationSafety(buffer),
       isPrimary
-        ? this.verifyPrimaryFaceSoloAndMatch(file.buffer, selfieBuffer)
+        ? this.verifyPrimaryFaceSoloAndMatch(buffer, selfieBuffer)
         : Promise.resolve(),
     ]);
 
-    if (aiCheck.isAiGenerated) {
+    if (pixelAiCheck.rejected) {
       const error = new Error(
-        aiCheck.reason ||
+        pixelAiCheck.reason ||
+        "AI-generated or AI-edited photos are not supported. Please upload a real, natural photo.",
+      ) as AppError;
+      error.statusCode = pixelAiCheck.code === "AI_DETECTOR_UNAVAILABLE" ? 503 : 400;
+      error.code = pixelAiCheck.code || "AI_GENERATED_IMAGE_NOT_SUPPORTED";
+      throw error;
+    }
+
+    if (syntheticCheck.isAiGenerated) {
+      const error = new Error(
+        syntheticCheck.reason ||
         "AI-generated or synthetic images are not supported. Please upload a real, genuine photo of yourself.",
       ) as AppError;
       error.statusCode = 400;
       error.code = "AI_GENERATED_IMAGE_NOT_SUPPORTED";
       throw error;
     }
+
+    if (!moderationCheck.safe) {
+      const error = new Error(
+        moderationCheck.error ||
+        "This photo violates our safety guidelines. Please choose a different photo.",
+      ) as AppError;
+      error.statusCode = 400;
+      error.code = moderationCheck.code || "UNSAFE_CONTENT_DETECTED";
+      throw error;
+    }
+
+    AiImageDetectionService.markBufferValidated(userId, isPrimary, buffer);
+    return validation;
+  }
+
+  private async validatePhotoCandidate(
+    userId: string,
+    file: Express.Multer.File,
+    isPrimary: boolean,
+    selfieBuffer?: Buffer,
+  ): Promise<void> {
+    await this.verifyPhotoAuthenticityAndSafety(
+      userId,
+      file.buffer,
+      file.originalname,
+      isPrimary,
+      selfieBuffer,
+    );
   }
 
   private async cleanupCloudinaryAssetQuietly(
@@ -289,11 +345,11 @@ class ProfileService {
       throw error;
     }
 
-    // 2. Parallel pre-upload validation: AI check & solo+selfie matching for primary photo
+    // 2. Parallel pre-upload validation: AI/edit check, moderation & solo+selfie matching for primary photo
     await Promise.all(
       files.map((file, index) => {
         const isPrimary = isUpdatingPrimary && index === 0;
-        return this.validatePhotoCandidate(file, isPrimary, selfieBuffer);
+        return this.validatePhotoCandidate(userId, file, isPrimary, selfieBuffer);
       }),
     );
 
@@ -388,6 +444,7 @@ class ProfileService {
       : undefined;
 
     await this.validatePhotoCandidate(
+      userId,
       file,
       existingPhoto.isPrimary,
       selfieBuffer,
@@ -943,19 +1000,6 @@ class ProfileService {
       throw error;
     }
 
-    const validation = validateProfilePhoto(
-      file.buffer,
-      file.originalName,
-      isPrimary,
-    );
-
-    if (!validation.isValid) {
-      const error = new Error(validation.error || "Invalid photo") as AppError;
-      error.statusCode = 400;
-      error.code = validation.code || "INVALID_PHOTO";
-      throw error;
-    }
-
     const selfieBuffer = isPrimary
       ? await this.getKycSelfieBuffer(userId).catch((selfieErr) => {
         console.warn(
@@ -966,22 +1010,13 @@ class ProfileService {
       })
       : undefined;
 
-    const [aiCheck] = await Promise.all([
-      RekognitionService.detectAiOrSyntheticImage(file.buffer),
-      isPrimary
-        ? this.verifyPrimaryFaceSoloAndMatch(file.buffer, selfieBuffer)
-        : Promise.resolve(),
-    ]);
-
-    if (aiCheck.isAiGenerated) {
-      const error = new Error(
-        aiCheck.reason ||
-        "AI-generated or synthetic images are not supported. Please upload a real, genuine photo of yourself.",
-      ) as AppError;
-      error.statusCode = 400;
-      error.code = "AI_GENERATED_IMAGE_NOT_SUPPORTED";
-      throw error;
-    }
+    const validation = await this.verifyPhotoAuthenticityAndSafety(
+      userId,
+      file.buffer,
+      file.originalName,
+      isPrimary,
+      selfieBuffer,
+    );
 
     return {
       valid: true,

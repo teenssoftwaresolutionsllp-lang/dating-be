@@ -58,17 +58,31 @@ export const OTP_CONFIG = {
     Number(process.env.OTP_RESEND_COOLDOWN_SECONDS) || 30,
   /** Maximum wrong attempts before OTP is invalidated */
   MAX_ATTEMPTS: 3,
-  /** Maximum OTP send/resend requests per phone number within 1 hour */
+  /** Short-window phone OTP cap duration in minutes (default: 30 minutes) */
+  PHONE_WINDOW_MINUTES: Number(process.env.OTP_PHONE_WINDOW_MINUTES) || 30,
+  /** Maximum OTP send/resend requests per phone number within PHONE_WINDOW_MINUTES */
   HOURLY_LIMIT_PER_PHONE: Number(process.env.OTP_HOURLY_LIMIT_PER_PHONE) || 5,
   /** Maximum OTP send/resend requests per phone number within 24 hours */
-  DAILY_LIMIT_PER_PHONE: Number(process.env.OTP_DAILY_LIMIT_PER_PHONE) || 10,
-  /** IP-based sliding window (seconds) for OTP send/resend requests */
+  DAILY_LIMIT_PER_PHONE: Number(process.env.OTP_DAILY_LIMIT_PER_PHONE) || 20,
+  /** Device-ID sliding window (seconds) for OTP send/resend requests */
+  DEVICE_SEND_WINDOW_SECONDS:
+    Number(process.env.OTP_DEVICE_SEND_WINDOW_SECONDS) || 900,
+  /** Maximum OTP send/resend requests per Device ID per window */
+  DEVICE_SEND_MAX_REQUESTS:
+    Number(process.env.OTP_DEVICE_SEND_MAX_REQUESTS) || 6,
+  /** Device-ID sliding window (seconds) for OTP verify requests */
+  DEVICE_VERIFY_WINDOW_SECONDS:
+    Number(process.env.OTP_DEVICE_VERIFY_WINDOW_SECONDS) || 900,
+  /** Maximum OTP verify requests per Device ID per window */
+  DEVICE_VERIFY_MAX_REQUESTS:
+    Number(process.env.OTP_DEVICE_VERIFY_MAX_REQUESTS) || 15,
+  /** IP-based sliding window (seconds) for OTP send/resend requests (shared Wi-Fi safety net) */
   IP_SEND_WINDOW_SECONDS: Number(process.env.OTP_IP_SEND_WINDOW_SECONDS) || 900,
   /** Maximum OTP send/resend requests per IP per window */
-  IP_SEND_MAX_REQUESTS: Number(process.env.OTP_IP_SEND_MAX_REQUESTS) || 10,
+  IP_SEND_MAX_REQUESTS: Number(process.env.OTP_IP_SEND_MAX_REQUESTS) || 60,
   /** IP-based sliding window (seconds) for OTP verify requests */
   IP_VERIFY_WINDOW_SECONDS:
     Number(process.env.OTP_IP_VERIFY_WINDOW_SECONDS) || 900,
   /** Maximum OTP verify requests per IP per window */
-  IP_VERIFY_MAX_REQUESTS: Number(process.env.OTP_IP_VERIFY_MAX_REQUESTS) || 15,
+  IP_VERIFY_MAX_REQUESTS: Number(process.env.OTP_IP_VERIFY_MAX_REQUESTS) || 100,
 };

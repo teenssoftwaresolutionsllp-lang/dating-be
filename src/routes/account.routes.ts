@@ -3,7 +3,9 @@ import AccountController from "../controllers/account.controller";
 import { authenticate } from "../middleware/auth.middleware";
 import { asyncHandler } from "../middleware/error.middleware";
 import {
+  otpSendDeviceLimiter,
   otpSendIpLimiter,
+  otpVerifyDeviceLimiter,
   otpVerifyIpLimiter,
 } from "../middleware/rate-limit.middleware";
 import { validateBody } from "../middleware/validation.middleware";
@@ -52,6 +54,7 @@ router.post("/deactivate", asyncHandler(AccountController.deactivate));
  */
 router.post(
   "/deletion-otp",
+  otpSendDeviceLimiter,
   otpSendIpLimiter,
   asyncHandler(AccountController.requestDeletionOtp),
 );
@@ -87,6 +90,7 @@ router.post(
  */
 router.post(
   "/delete",
+  otpVerifyDeviceLimiter,
   otpVerifyIpLimiter,
   validateBody(confirmAccountDeletionSchema),
   asyncHandler(AccountController.confirmDeletion),

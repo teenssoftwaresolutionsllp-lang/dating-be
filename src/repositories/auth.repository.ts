@@ -1,4 +1,5 @@
 import { and, count, desc, eq, gte, isNull, lt, sql } from "drizzle-orm";
+import { OTP_CONFIG } from "../config/constants";
 import { db } from "../db/index";
 import {
   otpVerifications,
@@ -46,8 +47,12 @@ class AuthRepository {
     latestCreatedAt: Date | null;
     hourlyCount: number;
     dailyCount: number;
+    oldestHourlyCreatedAt: Date | null;
+    oldestDailyCreatedAt: Date | null;
   }> {
-    const oneHourAgo = new Date(now.getTime() - 60 * 60 * 1000);
+    const shortWindowAgo = new Date(
+      now.getTime() - OTP_CONFIG.PHONE_WINDOW_MINUTES * 60 * 1000,
+    );
     const oneDayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
 
     const [[latestOtp], [hourlyRow], [dailyRow]] = await Promise.all([
@@ -64,17 +69,23 @@ class AuthRepository {
         .orderBy(desc(otpVerifications.createdAt))
         .limit(1),
       db
-        .select({ total: count() })
+        .select({
+          total: count(),
+          oldestCreatedAt: sql<Date | null>`MIN(${otpVerifications.createdAt})`,
+        })
         .from(otpVerifications)
         .where(
           and(
             eq(otpVerifications.identifier, identifier),
             eq(otpVerifications.purpose, purpose),
-            gte(otpVerifications.createdAt, oneHourAgo),
+            gte(otpVerifications.createdAt, shortWindowAgo),
           ),
         ),
       db
-        .select({ total: count() })
+        .select({
+          total: count(),
+          oldestCreatedAt: sql<Date | null>`MIN(${otpVerifications.createdAt})`,
+        })
         .from(otpVerifications)
         .where(
           and(
@@ -89,6 +100,8 @@ class AuthRepository {
       latestCreatedAt: latestOtp?.createdAt ?? null,
       hourlyCount: Number(hourlyRow?.total ?? 0),
       dailyCount: Number(dailyRow?.total ?? 0),
+      oldestHourlyCreatedAt: hourlyRow?.oldestCreatedAt ?? null,
+      oldestDailyCreatedAt: dailyRow?.oldestCreatedAt ?? null,
     };
   }
 

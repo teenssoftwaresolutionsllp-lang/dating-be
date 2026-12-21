@@ -3,7 +3,9 @@ import AuthController from "../controllers/auth.controller";
 import { authenticate } from "../middleware/auth.middleware";
 import { asyncHandler } from "../middleware/error.middleware";
 import {
+  otpSendDeviceLimiter,
   otpSendIpLimiter,
+  otpVerifyDeviceLimiter,
   otpVerifyIpLimiter,
   refreshTokenIpLimiter,
 } from "../middleware/rate-limit.middleware";
@@ -48,6 +50,7 @@ const router = Router();
  */
 router.post(
   "/send-otp",
+  otpSendDeviceLimiter,
   otpSendIpLimiter,
   validateBody(sendOtpSchema),
   asyncHandler(AuthController.sendOtp),
@@ -78,6 +81,7 @@ router.post(
  */
 router.post(
   "/resend-otp",
+  otpSendDeviceLimiter,
   otpSendIpLimiter,
   validateBody(sendOtpSchema),
   asyncHandler(AuthController.resendOtp),
@@ -125,6 +129,7 @@ router.post(
  */
 router.post(
   "/verify-otp",
+  otpVerifyDeviceLimiter,
   otpVerifyIpLimiter,
   validateBody(verifyOtpSchema),
   asyncHandler(AuthController.verifyOtp),

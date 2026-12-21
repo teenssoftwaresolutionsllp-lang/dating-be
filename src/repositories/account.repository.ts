@@ -12,6 +12,7 @@ import {
   sql,
 } from "drizzle-orm";
 import { cloudinaryConfigured } from "../config/cloudinary";
+import { OTP_CONFIG } from "../config/constants";
 import { getPhoneLoginAction } from "../services/account-lifecycle.rules";
 import { evaluateOtpQuota, type OtpQuotaCode } from "../services/otp-spam.rules";
 import { db } from "../db/index";
@@ -458,7 +459,9 @@ class AccountRepository {
         return { ok: false, code: "ACCOUNT_NOT_FOUND" };
       }
 
-      const oneHourAgo = new Date(now.getTime() - 60 * 60 * 1000);
+      const shortWindowAgo = new Date(
+        now.getTime() - OTP_CONFIG.PHONE_WINDOW_MINUTES * 60 * 1000,
+      );
       const oneDayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
 
       const [[latestOtp], [hourlyRow], [dailyRow]] = await Promise.all([
@@ -475,17 +478,23 @@ class AccountRepository {
           .orderBy(desc(otpVerifications.createdAt))
           .limit(1),
         transaction
-          .select({ total: count() })
+          .select({
+            total: count(),
+            oldestCreatedAt: sql<Date | null>`MIN(${otpVerifications.createdAt})`,
+          })
           .from(otpVerifications)
           .where(
             and(
               eq(otpVerifications.userId, userId),
               eq(otpVerifications.purpose, "DELETE_ACCOUNT"),
-              gte(otpVerifications.createdAt, oneHourAgo),
+              gte(otpVerifications.createdAt, shortWindowAgo),
             ),
           ),
         transaction
-          .select({ total: count() })
+          .select({
+            total: count(),
+            oldestCreatedAt: sql<Date | null>`MIN(${otpVerifications.createdAt})`,
+          })
           .from(otpVerifications)
           .where(
             and(
@@ -501,6 +510,8 @@ class AccountRepository {
         latestCreatedAt: latestOtp?.createdAt ?? null,
         hourlyCount: Number(hourlyRow?.total ?? 0),
         dailyCount: Number(dailyRow?.total ?? 0),
+        oldestHourlyCreatedAt: hourlyRow?.oldestCreatedAt ?? null,
+        oldestDailyCreatedAt: dailyRow?.oldestCreatedAt ?? null,
         resendCooldownSeconds,
       });
 

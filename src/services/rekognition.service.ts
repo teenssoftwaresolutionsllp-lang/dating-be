@@ -4,7 +4,9 @@ import {
   DetectTextCommand,
   DetectLabelsCommand,
   DetectFacesCommand,
+  DetectModerationLabelsCommand,
 } from "@aws-sdk/client-rekognition";
+import AiImageDetectionService from "./ai-image-detection.service";
 import {
   formatDisplayDob,
   isAtLeastAge,
@@ -288,28 +290,6 @@ export function verifyDocumentDobFromText(
   };
 }
 
-const AI_KEYWORDS = [
-  "midjourney",
-  "dall-e",
-  "dalle",
-  "stable diffusion",
-  "stablediffusion",
-  "comfyui",
-  "automatic1111",
-  "novelai",
-  "leonardo.ai",
-  "leonardo ai",
-  "bing image creator",
-  "adobe firefly",
-  "c2pa.actions.c2pa.created.generative",
-  "c2pa",
-  "flux.1",
-  "black forest labs",
-  "civitai",
-  "faceapp",
-  "negative prompt:",
-];
-
 const SYNTHETIC_LABELS = new Set([
   "digital art",
   "illustration",
@@ -378,26 +358,7 @@ export class RekognitionService {
   }
 
   private static hasAiMetadataKeyword(imageBuffer: Buffer): boolean {
-    try {
-      const headerLength = Math.min(imageBuffer.length, 64 * 1024);
-      const footerLength = Math.min(imageBuffer.length, 64 * 1024);
-      const head = imageBuffer.toString("binary", 0, headerLength).toLowerCase();
-      const tail = imageBuffer
-        .toString("binary", Math.max(0, imageBuffer.length - footerLength))
-        .toLowerCase();
-      const combined = `${head} ${tail}`;
-      for (const kw of AI_KEYWORDS) {
-        if (combined.includes(kw)) {
-          console.warn(
-            `⚠️ [AI Detection] Found generator keyword in metadata: "${kw}"`,
-          );
-          return true;
-        }
-      }
-    } catch {
-      // Ignore metadata decode errors
-    }
-    return false;
+    return AiImageDetectionService.scanMetadataForAiMarkers(imageBuffer).rejected;
   }
 
   private static hasSyntheticLabel(
@@ -977,56 +938,19 @@ export class RekognitionService {
 
   /**
    * 1. DETECT AI-GENERATED OR SYNTHETIC IMAGES
-   * Scans both image metadata/generator signatures (Midjourney, DALL-E, Stable Diffusion, etc.)
-   * and uses AWS Rekognition scene/concept labels (Digital Art, Illustration, CGI, Anime, Cartoon).
+   * Scans image metadata/generator signatures and uses AWS Rekognition scene/concept labels
+   * (Digital Art, Illustration, CGI, Anime, Cartoon) to block synthetic artwork/avatars.
    */
   public static async detectAiOrSyntheticImage(
     imageBuffer: Buffer,
   ): Promise<AiDetectionResult> {
-    // A. Check for AI generator fingerprints in raw metadata (Instant, 0MB RAM)
-    try {
-      const headerLength = Math.min(imageBuffer.length, 64 * 1024);
-      const footerLength = Math.min(imageBuffer.length, 64 * 1024);
-      const head = imageBuffer.toString("binary", 0, headerLength).toLowerCase();
-      const tail = imageBuffer
-        .toString("binary", Math.max(0, imageBuffer.length - footerLength))
-        .toLowerCase();
-      const combined = head + " " + tail;
-
-      const aiKeywords = [
-        "midjourney",
-        "dall-e",
-        "dalle",
-        "stable diffusion",
-        "stablediffusion",
-        "comfyui",
-        "automatic1111",
-        "novelai",
-        "leonardo.ai",
-        "leonardo ai",
-        "bing image creator",
-        "adobe firefly",
-        "c2pa.actions.c2pa.created.generative",
-        "c2pa",
-        "flux.1",
-        "black forest labs",
-        "civitai",
-        "faceapp",
-        "negative prompt:",
-      ];
-
-      for (const kw of aiKeywords) {
-        if (combined.includes(kw)) {
-          console.warn(`⚠️ [AI Detection] Found generator keyword in metadata: "${kw}"`);
-          return {
-            isAiGenerated: true,
-            reason:
-              "AI-generated or synthetic images are not supported. Please upload a real, genuine photo of yourself.",
-          };
-        }
-      }
-    } catch {
-      // Continue to cloud inspection
+    // A. Check for AI generator/editor fingerprints in raw metadata (Instant, 0MB RAM)
+    const metadataCheck = AiImageDetectionService.scanMetadataForAiMarkers(imageBuffer);
+    if (metadataCheck.rejected) {
+      return {
+        isAiGenerated: true,
+        reason: metadataCheck.reason,
+      };
     }
 
     if (!this.isConfigured()) {
@@ -1044,42 +968,82 @@ export class RekognitionService {
       const response = await this.client.send(command);
       const labels = response.Labels || [];
 
-      const syntheticLabels = new Set([
-        "digital art",
-        "illustration",
-        "drawing",
-        "cartoon",
-        "anime",
-        "cgi",
-        "animation",
-        "animated",
-        "graphic novel",
-        "artificial intelligence",
-        "avatar",
-        "sketch",
-        "clip art",
-        "painting",
-      ]);
-
-      for (const label of labels) {
-        const name = (label.Name || "").toLowerCase();
-        const conf = label.Confidence || 0;
-        if (syntheticLabels.has(name) && conf >= 75) {
-          console.warn(
-            `⚠️ [AI Detection] AWS flagged synthetic/non-photographic label: "${label.Name}" (${conf.toFixed(1)}%)`,
-          );
-          return {
-            isAiGenerated: true,
-            reason:
-              "AI-generated or synthetic images are not supported. Please upload a real, genuine photo of yourself.",
-          };
-        }
+      if (this.hasSyntheticLabel(labels)) {
+        return {
+          isAiGenerated: true,
+          reason:
+            "AI-generated or synthetic images are not supported. Please upload a real, genuine photo of yourself.",
+        };
       }
     } catch (err: any) {
       console.warn("⚠️ [AWS Rekognition] DetectLabels warning:", err?.message || err);
     }
 
     return { isAiGenerated: false };
+  }
+
+  /**
+   * 1A. DETECT UNSAFE / EXPLICIT CONTENT (Nudity, Violence, Drugs, Hate Symbols)
+   * Uses AWS Rekognition DetectModerationLabels across all uploaded profile & gallery photos.
+   */
+  public static async detectModerationSafety(
+    imageBuffer: Buffer,
+  ): Promise<{ safe: boolean; code?: string; error?: string; labels?: string[] }> {
+    if (!this.isConfigured()) {
+      return { safe: true };
+    }
+
+    const blockedCategories = new Set([
+      "explicit nudity",
+      "nudity",
+      "sexual activity",
+      "graphic female nudity",
+      "graphic male nudity",
+      "violence",
+      "graphic violence or gore",
+      "weapons",
+      "visually disturbing",
+      "drugs",
+      "hate symbols",
+    ]);
+
+    try {
+      const response = await this.client.send(
+        new DetectModerationLabelsCommand({
+          Image: { Bytes: imageBuffer },
+          MinConfidence: 75,
+        }),
+      );
+
+      const flagged = (response.ModerationLabels || [])
+        .filter((label) => {
+          const name = (label.Name || "").toLowerCase().trim();
+          const parent = (label.ParentName || "").toLowerCase().trim();
+          return blockedCategories.has(name) || blockedCategories.has(parent);
+        })
+        .map((label) => `${label.Name} (${Math.round(label.Confidence || 0)}%)`);
+
+      if (flagged.length > 0) {
+        console.warn(
+          `⚠️ [Photo Moderation] Rejected unsafe photo labels: ${flagged.join(", ")}`,
+        );
+        return {
+          safe: false,
+          code: "UNSAFE_CONTENT_DETECTED",
+          error:
+            "This photo violates our safety guidelines. Please choose a different photo.",
+          labels: flagged,
+        };
+      }
+
+      return { safe: true };
+    } catch (err: any) {
+      console.warn(
+        "⚠️ [AWS Rekognition] Moderation check warning:",
+        err?.message || err,
+      );
+      return { safe: true };
+    }
   }
 
   /**

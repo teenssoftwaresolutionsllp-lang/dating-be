@@ -97,6 +97,8 @@ export class AuthService {
       latestCreatedAt: usage.latestCreatedAt,
       hourlyCount: usage.hourlyCount,
       dailyCount: usage.dailyCount,
+      oldestHourlyCreatedAt: usage.oldestHourlyCreatedAt,
+      oldestDailyCreatedAt: usage.oldestDailyCreatedAt,
     });
 
     if (!quota.allowed) {

@@ -2,14 +2,51 @@ import { Router } from "express";
 import LocationController from "../controllers/location.controller";
 import { authenticate } from "../middleware/auth.middleware";
 import { asyncHandler } from "../middleware/error.middleware";
-import { validateBody } from "../middleware/validation.middleware";
+import { validateBody, validateQuery } from "../middleware/validation.middleware";
 import {
+  currentLocationUpdateSchema,
   googleLocationSelectionSchema,
+  locationSharingSchema,
   locationAutocompleteSchema,
+  nearbyUsersQuerySchema,
   popularLocationSelectionSchema,
 } from "../validation";
 
 const router = Router();
+
+router.patch(
+  "/location/current",
+  authenticate,
+  validateBody(currentLocationUpdateSchema),
+  asyncHandler(LocationController.updateCurrentLocation),
+);
+
+router.get(
+  "/location/current",
+  authenticate,
+  asyncHandler(LocationController.getCurrentLocation),
+);
+
+router.patch(
+  "/location/sharing",
+  authenticate,
+  validateBody(locationSharingSchema),
+  asyncHandler(LocationController.setLocationSharing),
+);
+
+router.get(
+  "/nearby-users",
+  authenticate,
+  validateQuery(nearbyUsersQuerySchema),
+  asyncHandler(LocationController.getNearbyUsers),
+);
+
+router.patch(
+  "/profile/location",
+  authenticate,
+  validateBody(googleLocationSelectionSchema),
+  asyncHandler(LocationController.saveGoogleLocation),
+);
 
 /**
  * @swagger

@@ -8,6 +8,20 @@
       "when": 1796704502462,
       "tag": "0000_easy_mastermind",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1797860800000,
+      "tag": "0001_location_discovery",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797835564254,
+      "tag": "0002_add_swipe_seen_at",
+      "breakpoints": true
     }
   ]
 }

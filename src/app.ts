@@ -27,15 +27,36 @@ const app: Express = express();
 app.set("trust proxy", 1);
 
 // Security and utility middleware
-app.use(cors());
+const configuredCorsOrigins = (process.env.CORS_ORIGIN || "")
+  .split(",")
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      if (
+        !origin ||
+        configuredCorsOrigins.includes("*") ||
+        configuredCorsOrigins.includes(origin) ||
+        (process.env.NODE_ENV !== "production" &&
+          /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin))
+      ) {
+        callback(null, true);
+        return;
+      }
+
+      callback(null, false);
+    },
+  }),
+);
 app.use(
   helmet({
     crossOriginResourcePolicy: { policy: "cross-origin" },
   }),
 );
-if (process.env.NODE_ENV !== "test") {
-  app.use(morgan("dev"));
-}
+// Keep request logging enabled locally and in normal application runs.
+app.use(morgan("dev"));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 

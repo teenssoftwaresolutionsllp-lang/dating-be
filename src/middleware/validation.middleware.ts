@@ -72,7 +72,24 @@ export const validateSocialAuth =
     return next();
   };
 
+export const validateQuery =
+  (schema: ZodType) => (req: Request, res: Response, next: NextFunction) => {
+    const result = schema.safeParse(req.query);
+
+    if (!result.success) {
+      return ApiResponse.error(res, {
+        statusCode: 400,
+        message: "Invalid query parameters",
+        code: "VALIDATION_ERROR",
+        errors: result.error.flatten(),
+      });
+    }
+
+    return next();
+  };
+
 export default {
   validateBody,
   validateSocialAuth,
+  validateQuery,
 };

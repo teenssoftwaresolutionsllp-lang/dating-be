@@ -156,6 +156,37 @@ class AuthRepository {
       .where(eq(userSessions.id, sessionId));
   }
 
+  async rotateSessionRefreshToken(
+    sessionId: string,
+    oldRefreshTokenHash: string,
+    values: Partial<NewUserSession>,
+  ): Promise<boolean> {
+    const rotated = await db
+      .update(userSessions)
+      .set(values)
+      .where(
+        and(
+          eq(userSessions.id, sessionId),
+          eq(userSessions.refreshTokenHash, oldRefreshTokenHash),
+          isNull(userSessions.revokedAt),
+        ),
+      )
+      .returning({ id: userSessions.id });
+
+    return rotated.length === 1;
+  }
+
+  async findSessionByRefreshTokenHash(
+    refreshTokenHash: string,
+  ): Promise<UserSession | undefined> {
+    const [session] = await db
+      .select()
+      .from(userSessions)
+      .where(eq(userSessions.refreshTokenHash, refreshTokenHash));
+
+    return session;
+  }
+
   async revokeSessionByRefreshTokenHash(
     refreshTokenHash: string,
   ): Promise<void> {

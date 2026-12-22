@@ -54,7 +54,18 @@ export class MessageController {
     // Real-time WebSocket delivery to recipient
     SocketService.emitToUser(receiverId, "new_message", result.message);
 
-    // Push notification to recipient (non-blocking)
+    // If earlier messages were retroactively redacted (split numbers / repeated template), sync both users
+    if (result.redactedMessages && result.redactedMessages.length > 0) {
+      const updatePayload = {
+        conversationId: result.message.conversationId,
+        updates: result.redactedMessages,
+      };
+      SocketService.emitToUser(senderId, "messages_updated", updatePayload);
+      SocketService.emitToUser(receiverId, "messages_updated", updatePayload);
+    }
+
+    // Push notification to recipient (non-blocking) - ALWAYS use masked message content
+    const safeContent = result.message.content || "";
     db.select({ name: profiles.name })
       .from(profiles)
       .where(eq(profiles.userId, senderId))
@@ -65,10 +76,10 @@ export class MessageController {
           messageType === "image"
             ? "📷 Sent you a photo"
             : messageType === "audio"
-            ? "🎤 Sent you a voice message"
-            : content.length > 100
-            ? content.slice(0, 97) + "..."
-            : content;
+              ? "🎤 Sent you a voice message"
+              : safeContent.length > 100
+                ? safeContent.slice(0, 97) + "..."
+                : safeContent;
 
         void sendPushNotification({
           userId: receiverId,

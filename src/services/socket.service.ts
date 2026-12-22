@@ -1,6 +1,7 @@
 import { Server as HttpServer } from "http";
 import { Server, Socket } from "socket.io";
 import { verifyAccessToken } from "../utils/jwt";
+import { maskPhoneNumbersInText } from "../utils/messageMasking";
 
 export interface AuthenticatedSocket extends Socket {
   userId?: string;
@@ -100,12 +101,31 @@ export class SocketService {
           const { recipientId, message, conversationId } = payload;
           if (!recipientId || !message) return;
 
+          const messageType = message?.messageType ?? "text";
+          let safeMessage = message;
+          if (messageType === "text" && typeof message?.content === "string") {
+            const masked = maskPhoneNumbersInText(message.content);
+            if (masked.wasMasked) {
+              safeMessage = {
+                ...message,
+                content: masked.maskedText,
+                metadata: {
+                  ...(typeof message.metadata === "object" && message.metadata
+                    ? message.metadata
+                    : {}),
+                  containsMaskedContact: true,
+                  maskReason: masked.reasons[0],
+                },
+              };
+            }
+          }
+
           // Dispatch to recipient's personal inbox room
-          this.io?.to(`user:${recipientId}`).emit("new_message", message);
+          this.io?.to(`user:${recipientId}`).emit("new_message", safeMessage);
 
           // If conversationId provided, also emit to that room
           if (conversationId) {
-            socket.to(`conv:${conversationId}`).emit("new_message", message);
+            socket.to(`conv:${conversationId}`).emit("new_message", safeMessage);
           }
         }
       );

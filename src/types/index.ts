@@ -272,6 +272,12 @@ export interface SendMessageResult {
   message: MessageRecord;
   isMatched: boolean;
   messagesRemaining: number | null;
+  redactedMessages?: Array<{
+    id: string;
+    content: string;
+    metadata?: Record<string, unknown>;
+  }>;
+  wasMasked?: boolean;
 }
 
 export interface ConversationHistory extends PaginatedResult<MessageRecord> {

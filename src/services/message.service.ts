@@ -31,6 +31,12 @@ import type {
   ConversationSummary,
   DeleteMessageParams,
 } from "../types/index";
+import {
+  DIGIT_ONLY_HISTORY_LIMIT,
+  analyzeMessageWithHistory,
+  maskConversationHistoryRows,
+  maskPhoneNumbersInText,
+} from "../utils/messageMasking";
 
 const PRE_MATCH_MESSAGE_LIMIT = 2;
 
@@ -189,13 +195,92 @@ export class MessageService {
         throw error;
       }
 
+      const trimmedContent = content.trim();
+      let finalContent = trimmedContent;
+      let messageMetadata: Record<string, unknown> | undefined;
+      let wasMasked = false;
+      const redactedMessages: Array<{
+        id: string;
+        content: string;
+        metadata?: Record<string, unknown>;
+      }> = [];
+
+      if (messageType === "text") {
+        const recentSenderRows = await tx
+          .select({
+            id: messages.id,
+            content: messages.content,
+            messageType: messages.messageType,
+            createdAt: messages.createdAt,
+            metadata: messages.metadata,
+          })
+          .from(messages)
+          .where(
+            and(
+              eq(messages.conversationId, conversation.id),
+              eq(messages.senderId, senderId),
+              eq(messages.messageType, "text"),
+              isNull(messages.deletedAt),
+            ),
+          )
+          .orderBy(desc(messages.createdAt))
+          .limit(DIGIT_ONLY_HISTORY_LIMIT);
+
+        // Pass oldest -> newest to the masking analyzer
+        const analysis = analyzeMessageWithHistory(
+          trimmedContent,
+          recentSenderRows.reverse(),
+        );
+
+        finalContent = analysis.maskedText;
+        wasMasked = analysis.wasMasked;
+
+        if (analysis.wasMasked) {
+          messageMetadata = {
+            containsMaskedContact: true,
+            maskReason: analysis.reasons[0],
+            maskReasons: analysis.reasons,
+          };
+        }
+
+        for (const redaction of analysis.redactions) {
+          const existingRow = recentSenderRows.find(
+            (row) => row.id === redaction.id,
+          );
+          const existingMeta =
+            existingRow?.metadata && typeof existingRow.metadata === "object"
+              ? (existingRow.metadata as Record<string, unknown>)
+              : {};
+          const updatedMeta: Record<string, unknown> = {
+            ...existingMeta,
+            containsMaskedContact: true,
+            maskReason: redaction.maskReason,
+          };
+
+          await tx
+            .update(messages)
+            .set({
+              content: redaction.content,
+              metadata: updatedMeta,
+            })
+            .where(eq(messages.id, redaction.id));
+
+          redactedMessages.push({
+            id: redaction.id,
+            content: redaction.content,
+            metadata: updatedMeta,
+          });
+        }
+      }
+
       const [message] = await tx
         .insert(messages)
         .values({
           conversationId: conversation.id,
           senderId,
-          content: content.trim(),
+          content: finalContent,
           messageType,
+          ...(messageMetadata ? { metadata: messageMetadata } : {}),
         })
         .returning();
       await tx
@@ -211,6 +296,7 @@ export class MessageService {
           receiverId,
           content: message.content || "",
           messageType: message.messageType,
+          metadata: message.metadata,
           isRead: false,
           isOwn: true,
           isDeleted: false,
@@ -222,6 +308,8 @@ export class MessageService {
           match.status === "active"
             ? null
             : Math.max(0, PRE_MATCH_MESSAGE_LIMIT - sentCount - 1),
+        wasMasked,
+        redactedMessages,
       };
     });
   }
@@ -311,7 +399,10 @@ export class MessageService {
       receipts.map((receipt) => `${receipt.messageId}:${receipt.userId}`),
     );
 
-    const allMessages = rows.map((message) => ({
+    // Apply all 3 masking layers in memory so old already-sent messages are also protected
+    const maskedRows = maskConversationHistoryRows(rows);
+
+    const allMessages = maskedRows.map((message) => ({
       id: message.id,
       conversationId: message.conversationId,
       senderId: message.senderId,
@@ -530,7 +621,10 @@ export class MessageService {
           lastMessage: latestMessage
             ? {
               id: latestMessage.id,
-              content: latestMessage.content,
+              content:
+                latestMessage.messageType === "text" && latestMessage.content
+                  ? maskPhoneNumbersInText(latestMessage.content).maskedText
+                  : latestMessage.content,
               senderId: latestMessage.senderId,
               messageType: latestMessage.messageType,
               createdAt: latestMessage.createdAt,

@@ -18,8 +18,8 @@ export interface SendSmsOtpResult {
  * @returns 4-digit OTP string
  */
 export const generateOTP = (length: number = OTP_CONFIG.LENGTH): string => {
-  if (process.env.NODE_ENV !== "production") {
-    return "1234";
+  if (process.env.NODE_ENV === "test" || process.env.OTP_FIXED_CODE) {
+    return process.env.OTP_FIXED_CODE || "1234";
   }
 
   // Generates 4-digit numeric code from 1000 to 9999

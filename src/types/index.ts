@@ -107,6 +107,7 @@ export interface RefreshTokenParams {
 export interface LogoutParams {
   refreshToken?: string;
   userId?: string;
+  pushToken?: string;
 }
 
 // API Response Structures
@@ -264,6 +265,7 @@ export interface MessageRecord {
   isDeleted: boolean;
   createdAt: Date;
   updatedAt: Date;
+  metadata?: unknown;
 }
 
 export interface SendMessageResult {
@@ -273,8 +275,11 @@ export interface SendMessageResult {
 }
 
 export interface ConversationHistory extends PaginatedResult<MessageRecord> {
+  matchId?: string | null;
   isMatched: boolean;
   messagesRemaining: number | null;
+  isUnavailable?: boolean;
+  unavailableReason?: string;
 }
 
 export interface GetConversationParams {
@@ -286,11 +291,13 @@ export interface GetConversationParams {
 
 export interface ConversationSummary {
   conversationId: string;
+  matchId?: string | null;
   partner: {
     id: string;
     name: string;
     primaryPhoto: string | null;
     isOnline: boolean;
+    isUnavailable?: boolean;
   };
   lastMessage: {
     id: string;
@@ -304,6 +311,8 @@ export interface ConversationSummary {
   lastActivityAt: Date;
   isMatched: boolean;
   messagesRemaining: number | null;
+  isUnavailable?: boolean;
+  unavailableReason?: string;
 }
 
 export interface DeleteMessageParams {

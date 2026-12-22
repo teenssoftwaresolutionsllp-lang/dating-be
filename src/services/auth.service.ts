@@ -9,6 +9,8 @@ import { generateOTP, sendSmsOTP } from "../utils/otp";
 import { generateTokens, verifyRefreshToken } from "../utils/jwt";
 import AuthRepository from "../repositories/auth.repository";
 import AccountRepository from "../repositories/account.repository";
+import { evaluateOtpQuota } from "./otp-spam.rules";
+import { SocketService } from "./socket.service";
 
 import type {
   AppError,
@@ -25,14 +27,6 @@ import type {
   SafeUser,
   User,
 } from "../types/index";
-
-type SocialAuthParams = {
-  provider: string;
-  providerUserId: string;
-  providerEmail?: string;
-  userAgent?: string | null;
-  ipAddress?: string | null;
-};
 
 export class AuthService {
   static hashOtp(otp: string): string {
@@ -78,7 +72,7 @@ export class AuthService {
       userId: user.id,
       phone: user.phone,
       countryCode,
-      preferredLanguage,
+      preferredLanguage: user.preferredLanguage || preferredLanguage || "en",
       role: user.role,
       isVerified: user.phoneVerified,
       isActive: user.status === "active",
@@ -86,6 +80,36 @@ export class AuthService {
       createdAt: user.createdAt,
       updatedAt: user.updatedAt,
     };
+  }
+
+  private static async assertOtpRequestAllowed(
+    fullPhone: string,
+    purpose: string,
+    now: Date,
+  ): Promise<void> {
+    const usage = await AuthRepository.getOtpUsageStats(
+      fullPhone,
+      purpose,
+      now,
+    );
+    const quota = evaluateOtpQuota({
+      now,
+      latestCreatedAt: usage.latestCreatedAt,
+      hourlyCount: usage.hourlyCount,
+      dailyCount: usage.dailyCount,
+      oldestHourlyCreatedAt: usage.oldestHourlyCreatedAt,
+      oldestDailyCreatedAt: usage.oldestDailyCreatedAt,
+    });
+
+    if (!quota.allowed) {
+      const error = new Error(quota.message) as AppError;
+      error.statusCode = 429;
+      error.code = quota.code;
+      if (quota.remainingSeconds !== undefined) {
+        error.remainingSeconds = quota.remainingSeconds;
+      }
+      throw error;
+    }
   }
 
   /**
@@ -99,28 +123,12 @@ export class AuthService {
     const fullPhone = `${countryCode}${localPhone}`;
     const now = new Date();
 
-    // Check for existing active OTP with cooldown (30s)
-    const latestOtpRecord = await AuthRepository.findLatestActiveOtp(
+    // Enforce 30s cooldown plus hourly and daily per-phone OTP caps
+    await AuthService.assertOtpRequestAllowed(
       fullPhone,
       OTP_PURPOSES.LOGIN,
+      now,
     );
-
-    if (latestOtpRecord) {
-      const cooldownTime =
-        new Date(latestOtpRecord.createdAt).getTime() +
-        OTP_CONFIG.RESEND_COOLDOWN_SECONDS * 1000;
-      const currentTime = now.getTime();
-      if (cooldownTime > currentTime) {
-        const remainingSeconds = Math.ceil((cooldownTime - currentTime) / 1000);
-        const error = new Error(
-          `Please wait ${remainingSeconds} seconds before requesting a new OTP.`,
-        ) as AppError;
-        error.statusCode = 429;
-        error.code = "OTP_COOLDOWN_ACTIVE";
-        error.remainingSeconds = remainingSeconds;
-        throw error;
-      }
-    }
 
     // Generate 4-digit OTP
     const otpCode = generateOTP(OTP_CONFIG.LENGTH);
@@ -151,8 +159,11 @@ export class AuthService {
       resendCooldown: OTP_CONFIG.RESEND_COOLDOWN_SECONDS,
     };
 
-    // Return devOtp in non-production for testing convenience
-    if (process.env.NODE_ENV !== "production") {
+    // Return devOtp only if MSG91 is not active (mock development mode)
+    const hasMsg91 = Boolean(
+      process.env.MSG91_AUTH_KEY?.trim() && process.env.MSG91_TEMPLATE_ID?.trim()
+    );
+    if (process.env.NODE_ENV !== "production" && !hasMsg91) {
       responseData.devOtp = otpCode;
     }
 
@@ -231,6 +242,7 @@ export class AuthService {
     const { user, isNewUser } = await AccountRepository.resolvePhoneLogin(
       fullPhone,
       now,
+      preferredLanguage,
     );
     await AuthRepository.associateOtpWithUser(otpRecord.id, user.id);
 
@@ -280,29 +292,12 @@ export class AuthService {
     const fullPhone = `${countryCode}${localPhone}`;
     const now = new Date();
 
-    // Fetch the most recent un-verified OTP for this number
-    const latestOtpRecord = await AuthRepository.findLatestActiveOtp(
+    // Enforce 30s cooldown plus hourly and daily per-phone OTP caps
+    await AuthService.assertOtpRequestAllowed(
       fullPhone,
       OTP_PURPOSES.LOGIN,
+      now,
     );
-
-    if (latestOtpRecord) {
-      const createdAtTime = new Date(latestOtpRecord.createdAt).getTime();
-      const elapsed = now.getTime() - createdAtTime;
-      const cooldownMs = OTP_CONFIG.RESEND_COOLDOWN_SECONDS * 1000;
-
-      // Enforce 30-second cooldown
-      if (elapsed < cooldownMs) {
-        const remainingSeconds = Math.ceil((cooldownMs - elapsed) / 1000);
-        const error = new Error(
-          `Please wait ${remainingSeconds} second(s) before requesting a new OTP.`,
-        ) as AppError;
-        error.statusCode = 429;
-        error.code = "OTP_COOLDOWN_ACTIVE";
-        error.remainingSeconds = remainingSeconds;
-        throw error;
-      }
-    }
 
     // Generate a fresh 4-digit OTP
     const otpCode = generateOTP(OTP_CONFIG.LENGTH);
@@ -333,8 +328,11 @@ export class AuthService {
       resendCooldown: OTP_CONFIG.RESEND_COOLDOWN_SECONDS,
     };
 
-    // Expose the OTP in non-production environments for easy testing
-    if (process.env.NODE_ENV !== "production") {
+    // Return devOtp only if MSG91 is not active (mock development mode)
+    const hasMsg91 = Boolean(
+      process.env.MSG91_AUTH_KEY?.trim() && process.env.MSG91_TEMPLATE_ID?.trim()
+    );
+    if (process.env.NODE_ENV !== "production" && !hasMsg91) {
       responseData.devOtp = otpCode;
     }
 
@@ -355,85 +353,15 @@ export class AuthService {
       throw error;
     }
 
-    const user = await AuthRepository.findUserById(userId);
-    if (!user) {
+    const updatedUser = await AuthRepository.updateUserLanguage(userId, language);
+    if (!updatedUser) {
       const error = new Error("User not found") as AppError;
       error.statusCode = 404;
       error.code = "USER_NOT_FOUND";
       throw error;
     }
 
-    return { userId, language };
-  }
-
-  static async socialAuth({
-    provider,
-    providerUserId,
-    providerEmail,
-    userAgent = null,
-    ipAddress = null,
-  }: SocialAuthParams): Promise<AuthResult> {
-    const email = providerEmail || `${provider}_${providerUserId}@oauth.auth`;
-    const now = new Date();
-    const existingUser = await AuthRepository.findUserByEmail(email);
-    const isNewUser = !existingUser;
-    const user = existingUser
-      ? await AuthRepository.markUserLogin(existingUser.id, now)
-      : await AuthRepository.createUser({
-          email,
-          authProvider: provider,
-          emailVerified: true,
-          phoneVerified: false,
-          status: "active",
-        });
-    const sessionId = randomUUID();
-    const tokens = generateTokens(
-      { id: user.id, phone: user.phone, role: user.role },
-      sessionId,
-    );
-
-    await AuthRepository.createSession({
-      id: sessionId,
-      userId: user.id,
-      refreshTokenHash: AuthService.hashRefreshToken(tokens.refreshToken),
-      userAgent,
-      ipAddress,
-      expiresAt: new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000),
-    });
-
-    return {
-      isNewUser,
-      user: AuthService.toSafeUser(user),
-      tokens,
-      provider,
-    };
-  }
-
-  /**
-   * Get Current Authenticated User Details
-   */
-  static async getCurrentUser(userId: string): Promise<SafeUser> {
-    const user = await AuthRepository.findUserById(userId);
-
-    if (!user) {
-      const error = new Error("User not found") as AppError;
-      error.statusCode = 404;
-      error.code = "USER_NOT_FOUND";
-      throw error;
-    }
-
-    return {
-      id: user.id,
-      userId: user.id,
-      phone: user.phone,
-      countryCode: "+1",
-      preferredLanguage: "en",
-      role: user.role,
-      isVerified: user.phoneVerified,
-      isActive: user.status === "active",
-      profileCompleted: false,
-      createdAt: user.createdAt,
-    };
+    return { userId, language: updatedUser.preferredLanguage };
   }
 
   /**
@@ -515,25 +443,34 @@ export class AuthService {
    */
   static async logout({
     refreshToken,
-    userId: _userId,
+    userId,
+    pushToken,
   }: LogoutParams): Promise<{ success: boolean; message: string }> {
+    let resolvedUserId = userId;
+
     if (refreshToken) {
-      await AuthRepository.revokeSessionByRefreshTokenHash(
-        AuthService.hashRefreshToken(refreshToken),
-      );
+      const tokenHash = AuthService.hashRefreshToken(refreshToken);
+      if (!resolvedUserId) {
+        const session =
+          await AuthRepository.findSessionByRefreshTokenHash(tokenHash);
+        resolvedUserId = session?.userId;
+      }
+      await AuthRepository.revokeSessionByRefreshTokenHash(tokenHash);
+    }
+
+    await AuthRepository.revokeDeviceTokens({
+      userId: resolvedUserId,
+      pushToken,
+    });
+
+    if (resolvedUserId) {
+      SocketService.disconnectUser(resolvedUserId);
     }
 
     return {
       success: true,
       message: "Logged out successfully",
     };
-  }
-
-  /**
-   * Revoke every active session for a user.
-   */
-  static async logoutAllSessions(userId: string): Promise<void> {
-    await AuthRepository.revokeAllSessions(userId);
   }
 }
 

@@ -1,6 +1,5 @@
 import type { Request, Response, NextFunction } from "express";
 import type { ZodType } from "zod";
-import { SUPPORTED_LANGUAGES } from "../config/constants";
 import ApiResponse from "../utils/response";
 
 export const validateBody =

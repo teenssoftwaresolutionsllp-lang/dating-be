@@ -1,9 +1,11 @@
-import { and, desc, eq, isNull, lt, sql } from "drizzle-orm";
+import { and, count, desc, eq, gte, isNull, lt, sql } from "drizzle-orm";
+import { OTP_CONFIG } from "../config/constants";
 import { db } from "../db/index";
 import {
   otpVerifications,
   type NewOtpVerification,
   type OtpVerification,
+  userDevices,
   userSessions,
   type NewUserSession,
   type UserSession,
@@ -35,6 +37,72 @@ class AuthRepository {
 
   async createOtp(values: NewOtpVerification): Promise<void> {
     await db.insert(otpVerifications).values(values);
+  }
+
+  async getOtpUsageStats(
+    identifier: string,
+    purpose: string,
+    now: Date,
+  ): Promise<{
+    latestCreatedAt: Date | null;
+    hourlyCount: number;
+    dailyCount: number;
+    oldestHourlyCreatedAt: Date | null;
+    oldestDailyCreatedAt: Date | null;
+  }> {
+    const shortWindowAgo = new Date(
+      now.getTime() - OTP_CONFIG.PHONE_WINDOW_MINUTES * 60 * 1000,
+    );
+    const oneDayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+
+    const [[latestOtp], [hourlyRow], [dailyRow]] = await Promise.all([
+      db
+        .select({ createdAt: otpVerifications.createdAt })
+        .from(otpVerifications)
+        .where(
+          and(
+            eq(otpVerifications.identifier, identifier),
+            eq(otpVerifications.purpose, purpose),
+            isNull(otpVerifications.verifiedAt),
+          ),
+        )
+        .orderBy(desc(otpVerifications.createdAt))
+        .limit(1),
+      db
+        .select({
+          total: count(),
+          oldestCreatedAt: sql<Date | null>`MIN(${otpVerifications.createdAt})`,
+        })
+        .from(otpVerifications)
+        .where(
+          and(
+            eq(otpVerifications.identifier, identifier),
+            eq(otpVerifications.purpose, purpose),
+            gte(otpVerifications.createdAt, shortWindowAgo),
+          ),
+        ),
+      db
+        .select({
+          total: count(),
+          oldestCreatedAt: sql<Date | null>`MIN(${otpVerifications.createdAt})`,
+        })
+        .from(otpVerifications)
+        .where(
+          and(
+            eq(otpVerifications.identifier, identifier),
+            eq(otpVerifications.purpose, purpose),
+            gte(otpVerifications.createdAt, oneDayAgo),
+          ),
+        ),
+    ]);
+
+    return {
+      latestCreatedAt: latestOtp?.createdAt ?? null,
+      hourlyCount: Number(hourlyRow?.total ?? 0),
+      dailyCount: Number(dailyRow?.total ?? 0),
+      oldestHourlyCreatedAt: hourlyRow?.oldestCreatedAt ?? null,
+      oldestDailyCreatedAt: dailyRow?.oldestCreatedAt ?? null,
+    };
   }
 
   async incrementOtpAttempts(
@@ -109,6 +177,16 @@ class AuthRepository {
 
   async findUserById(userId: string): Promise<User | undefined> {
     const [user] = await db.select().from(users).where(eq(users.id, userId));
+
+    return user;
+  }
+
+  async updateUserLanguage(userId: string, language: string): Promise<User | undefined> {
+    const [user] = await db
+      .update(users)
+      .set({ preferredLanguage: language, updatedAt: new Date() })
+      .where(eq(users.id, userId))
+      .returning();
 
     return user;
   }
@@ -194,6 +272,45 @@ class AuthRepository {
       .update(userSessions)
       .set({ revokedAt: new Date() })
       .where(eq(userSessions.refreshTokenHash, refreshTokenHash));
+  }
+
+  async revokeDeviceTokens({
+    userId,
+    pushToken,
+  }: {
+    userId?: string;
+    pushToken?: string;
+  }): Promise<void> {
+    const now = new Date();
+    const cleanToken = pushToken?.trim();
+
+    if (cleanToken) {
+      await db
+        .update(userDevices)
+        .set({ revokedAt: now })
+        .where(
+          userId
+            ? and(
+              eq(userDevices.deviceToken, cleanToken),
+              eq(userDevices.userId, userId),
+              isNull(userDevices.revokedAt),
+            )
+            : and(
+              eq(userDevices.deviceToken, cleanToken),
+              isNull(userDevices.revokedAt),
+            ),
+        );
+      return;
+    }
+
+    if (userId) {
+      await db
+        .update(userDevices)
+        .set({ revokedAt: now })
+        .where(
+          and(eq(userDevices.userId, userId), isNull(userDevices.revokedAt)),
+        );
+    }
   }
 
   async revokeAllSessions(userId: string): Promise<void> {

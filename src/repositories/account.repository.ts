@@ -1,7 +1,9 @@
 import {
   and,
+  count,
   desc,
   eq,
+  gte,
   inArray,
   isNull,
   isNotNull,
@@ -10,7 +12,9 @@ import {
   sql,
 } from "drizzle-orm";
 import { cloudinaryConfigured } from "../config/cloudinary";
+import { OTP_CONFIG } from "../config/constants";
 import { getPhoneLoginAction } from "../services/account-lifecycle.rules";
+import { evaluateOtpQuota, type OtpQuotaCode } from "../services/otp-spam.rules";
 import { db } from "../db/index";
 import {
   accountDeletionMedia,
@@ -21,6 +25,7 @@ import {
   messages,
   otpVerifications,
   profilePhotos,
+  userDevices,
   userSessions,
   userLoginEvents,
   users,
@@ -163,6 +168,7 @@ const enqueueUserMedia = async (
 const deleteUserInTransaction = async (
   transaction: Transaction,
   userId: string,
+  options: { preserveLoginOtpQuota?: boolean } = {},
 ): Promise<string[]> => {
   const [account] = await transaction
     .select({ phone: users.phone })
@@ -178,16 +184,51 @@ const deleteUserInTransaction = async (
   await transaction
     .delete(userLoginEvents)
     .where(eq(userLoginEvents.userId, userId));
-  await transaction
-    .delete(otpVerifications)
-    .where(
-      account?.phone
-        ? or(
+
+  if (options.preserveLoginOtpQuota) {
+    // Preserve LOGIN OTP history for Option A hourly/daily spam quotas while
+    // detaching the deleted user foreign key so cascading user deletion keeps the quota rows.
+    const now = new Date();
+    const phoneOrUserMatch = account?.phone
+      ? or(
+        eq(otpVerifications.userId, userId),
+        eq(otpVerifications.identifier, account.phone),
+      )
+      : eq(otpVerifications.userId, userId);
+
+    await transaction
+      .update(otpVerifications)
+      .set({ userId: null })
+      .where(and(phoneOrUserMatch, eq(otpVerifications.purpose, "LOGIN")));
+    await transaction
+      .update(otpVerifications)
+      .set({ verifiedAt: now })
+      .where(
+        and(
+          phoneOrUserMatch,
+          eq(otpVerifications.purpose, "LOGIN"),
+          isNull(otpVerifications.verifiedAt),
+        ),
+      );
+    await transaction
+      .delete(otpVerifications)
+      .where(and(phoneOrUserMatch, sql`${otpVerifications.purpose} <> 'LOGIN'`));
+  } else {
+    await transaction
+      .delete(otpVerifications)
+      .where(
+        account?.phone
+          ? or(
             eq(otpVerifications.userId, userId),
             eq(otpVerifications.identifier, account.phone),
           )
-        : eq(otpVerifications.userId, userId),
-    );
+          : eq(otpVerifications.userId, userId),
+      );
+  }
+
+  await transaction
+    .delete(userDevices)
+    .where(eq(userDevices.userId, userId));
   await transaction.delete(users).where(eq(users.id, userId));
   return jobIds;
 };
@@ -200,24 +241,25 @@ export type PhoneLoginResolution = {
 export type DeletionOtpResult =
   | { ok: true; cleanupJobIds: string[] }
   | {
-      ok: false;
-      code:
-        | "ACCOUNT_NOT_FOUND"
-        | "ACCOUNT_INACTIVE"
-        | "OTP_NOT_FOUND"
-        | "OTP_EXPIRED"
-        | "OTP_MAX_ATTEMPTS_EXCEEDED"
-        | "INVALID_OTP";
-      remainingAttempts?: number;
-    };
+    ok: false;
+    code:
+    | "ACCOUNT_NOT_FOUND"
+    | "ACCOUNT_INACTIVE"
+    | "OTP_NOT_FOUND"
+    | "OTP_EXPIRED"
+    | "OTP_MAX_ATTEMPTS_EXCEEDED"
+    | "INVALID_OTP";
+    remainingAttempts?: number;
+  };
 
 export type RequestDeletionOtpResult =
   | { ok: true; phone: string }
   | {
-      ok: false;
-      code: "ACCOUNT_NOT_FOUND" | "OTP_COOLDOWN_ACTIVE";
-      remainingSeconds?: number;
-    };
+    ok: false;
+    code: "ACCOUNT_NOT_FOUND" | OtpQuotaCode;
+    message?: string;
+    remainingSeconds?: number;
+  };
 
 class AccountRepository {
   async findUserById(userId: string): Promise<User | undefined> {
@@ -257,6 +299,13 @@ class AccountRepository {
           and(eq(userSessions.userId, userId), isNull(userSessions.revokedAt)),
         );
 
+      await transaction
+        .update(userDevices)
+        .set({ revokedAt: now })
+        .where(
+          and(eq(userDevices.userId, userId), isNull(userDevices.revokedAt)),
+        );
+
       return deactivatedUser;
     });
   }
@@ -264,7 +313,12 @@ class AccountRepository {
   async resolvePhoneLogin(
     phone: string,
     now: Date,
+    preferredLanguage?: string,
   ): Promise<PhoneLoginResolution> {
+    const validLang =
+      preferredLanguage === "te" || preferredLanguage === "hi"
+        ? preferredLanguage
+        : "en";
     return db.transaction(async (transaction) => {
       const [existingUser] = await transaction
         .select()
@@ -280,6 +334,7 @@ class AccountRepository {
             phoneVerified: true,
             status: "active",
             authProvider: "phone",
+            preferredLanguage: validLang,
             lastLoginAt: now,
             lastActiveAt: now,
           })
@@ -305,6 +360,7 @@ class AccountRepository {
           .update(users)
           .set({
             phoneVerified: true,
+            preferredLanguage: validLang || existingUser.preferredLanguage,
             lastLoginAt: now,
             lastActiveAt: now,
             updatedAt: now,
@@ -322,6 +378,7 @@ class AccountRepository {
             deactivatedAt: null,
             deletionScheduledAt: null,
             phoneVerified: true,
+            preferredLanguage: validLang || existingUser.preferredLanguage,
             lastLoginAt: now,
             lastActiveAt: now,
             updatedAt: now,
@@ -340,6 +397,7 @@ class AccountRepository {
             phoneVerified: true,
             status: "active",
             authProvider: "phone",
+            preferredLanguage: validLang,
             lastLoginAt: now,
             lastActiveAt: now,
           })
@@ -401,31 +459,69 @@ class AccountRepository {
         return { ok: false, code: "ACCOUNT_NOT_FOUND" };
       }
 
-      const [latestOtp] = await transaction
-        .select()
-        .from(otpVerifications)
-        .where(
-          and(
-            eq(otpVerifications.userId, userId),
-            eq(otpVerifications.purpose, "DELETE_ACCOUNT"),
-            isNull(otpVerifications.verifiedAt),
-          ),
-        )
-        .orderBy(desc(otpVerifications.createdAt))
-        .limit(1);
+      const shortWindowAgo = new Date(
+        now.getTime() - OTP_CONFIG.PHONE_WINDOW_MINUTES * 60 * 1000,
+      );
+      const oneDayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
 
-      if (latestOtp) {
-        const elapsedSeconds = Math.floor(
-          (now.getTime() - latestOtp.createdAt.getTime()) / 1000,
-        );
-        const remainingSeconds = resendCooldownSeconds - elapsedSeconds;
-        if (remainingSeconds > 0) {
-          return {
-            ok: false,
-            code: "OTP_COOLDOWN_ACTIVE",
-            remainingSeconds,
-          };
-        }
+      const [[latestOtp], [hourlyRow], [dailyRow]] = await Promise.all([
+        transaction
+          .select({ createdAt: otpVerifications.createdAt })
+          .from(otpVerifications)
+          .where(
+            and(
+              eq(otpVerifications.userId, userId),
+              eq(otpVerifications.purpose, "DELETE_ACCOUNT"),
+              isNull(otpVerifications.verifiedAt),
+            ),
+          )
+          .orderBy(desc(otpVerifications.createdAt))
+          .limit(1),
+        transaction
+          .select({
+            total: count(),
+            oldestCreatedAt: sql<Date | null>`MIN(${otpVerifications.createdAt})`,
+          })
+          .from(otpVerifications)
+          .where(
+            and(
+              eq(otpVerifications.userId, userId),
+              eq(otpVerifications.purpose, "DELETE_ACCOUNT"),
+              gte(otpVerifications.createdAt, shortWindowAgo),
+            ),
+          ),
+        transaction
+          .select({
+            total: count(),
+            oldestCreatedAt: sql<Date | null>`MIN(${otpVerifications.createdAt})`,
+          })
+          .from(otpVerifications)
+          .where(
+            and(
+              eq(otpVerifications.userId, userId),
+              eq(otpVerifications.purpose, "DELETE_ACCOUNT"),
+              gte(otpVerifications.createdAt, oneDayAgo),
+            ),
+          ),
+      ]);
+
+      const quota = evaluateOtpQuota({
+        now,
+        latestCreatedAt: latestOtp?.createdAt ?? null,
+        hourlyCount: Number(hourlyRow?.total ?? 0),
+        dailyCount: Number(dailyRow?.total ?? 0),
+        oldestHourlyCreatedAt: hourlyRow?.oldestCreatedAt ?? null,
+        oldestDailyCreatedAt: dailyRow?.oldestCreatedAt ?? null,
+        resendCooldownSeconds,
+      });
+
+      if (!quota.allowed) {
+        return {
+          ok: false,
+          code: quota.code,
+          message: quota.message,
+          remainingSeconds: quota.remainingSeconds,
+        };
       }
 
       await transaction.insert(otpVerifications).values({
@@ -569,6 +665,36 @@ class AccountRepository {
       .from(accountDeletionMedia)
       .orderBy(accountDeletionMedia.createdAt)
       .limit(limit);
+  }
+
+  async findPendingMediaCleanupByIds(jobIds: string[]) {
+    if (jobIds.length === 0) return [];
+    return db
+      .select()
+      .from(accountDeletionMedia)
+      .where(inArray(accountDeletionMedia.id, jobIds));
+  }
+
+  async abandonIncompleteUser(
+    userId: string,
+  ): Promise<
+    | { ok: true; cleanupJobIds: string[] }
+    | { ok: false; code: "ACCOUNT_NOT_FOUND" }
+  > {
+    return db.transaction(async (transaction) => {
+      const [user] = await transaction
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.id, userId))
+        .for("update");
+
+      if (!user) return { ok: false, code: "ACCOUNT_NOT_FOUND" };
+
+      const cleanupJobIds = await deleteUserInTransaction(transaction, userId, {
+        preserveLoginOtpQuota: true,
+      });
+      return { ok: true, cleanupJobIds };
+    });
   }
 
   async deleteMediaCleanupJob(jobId: string): Promise<void> {

@@ -22,3 +22,11 @@ export const getDeactivationDeadline = (
   deadline.setUTCDate(deadline.getUTCDate() + calendarDays);
   return deadline;
 };
+
+/**
+ * Only accounts whose onboarding has not been completed can be deleted
+ * immediately without a secondary deletion OTP when leaving onboarding.
+ */
+export const canAbandonOnboarding = (
+  onboardingStep?: string | null,
+): boolean => Boolean(onboardingStep && onboardingStep !== "completed");

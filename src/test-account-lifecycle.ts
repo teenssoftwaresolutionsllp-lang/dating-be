@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import {
+  canAbandonOnboarding,
   getDeactivationDeadline,
   getPhoneLoginAction,
 } from "./services/account-lifecycle.rules";
@@ -35,6 +36,15 @@ test("phone login decisions respect deadline and account status", () => {
   assert.equal(getPhoneLoginAction("deleted", null, fixedNow), "replace");
   assert.equal(getPhoneLoginAction("suspended", null, fixedNow), "reject");
   assert.equal(getPhoneLoginAction("banned", null, fixedNow), "reject");
+});
+
+test("abandon-onboarding rule allows incomplete steps and blocks completed accounts", () => {
+  assert.equal(canAbandonOnboarding("set-profile"), true);
+  assert.equal(canAbandonOnboarding("birthday"), true);
+  assert.equal(canAbandonOnboarding("ideal-match"), true);
+  assert.equal(canAbandonOnboarding("completed"), false);
+  assert.equal(canAbandonOnboarding(null), false);
+  assert.equal(canAbandonOnboarding(undefined), false);
 });
 
 const testDatabaseUrl = process.env.TEST_DATABASE_URL;
@@ -693,6 +703,52 @@ test(
         ).length,
         0,
       );
+
+      // Verify incomplete onboarding abandon deletes account/profile while keeping LOGIN OTP quota (Option A)
+      const abandonPhone = newPhone();
+      await createLoginOtp(abandonPhone);
+      const abandonUser = await createUser(abandonPhone);
+      await addProfile(abandonUser.id);
+      await addStoredPhoto(abandonUser.id);
+      await db
+        .update(schema.otpVerifications)
+        .set({ userId: abandonUser.id, verifiedAt: new Date() })
+        .where(
+          (await import("drizzle-orm")).eq(
+            schema.otpVerifications.identifier,
+            abandonPhone,
+          ),
+        );
+
+      const abandonResult = await AccountService.abandonIncompleteOnboarding(
+        abandonUser.id,
+      );
+      assert.equal(abandonResult.deleted, true);
+      assert.equal(
+        await AccountRepository.findUserById(abandonUser.id),
+        undefined,
+      );
+
+      const preservedLoginOtps = await db
+        .select()
+        .from(schema.otpVerifications)
+        .where(
+          (await import("drizzle-orm")).eq(
+            schema.otpVerifications.identifier,
+            abandonPhone,
+          ),
+        );
+      assert.equal(preservedLoginOtps.length, 1);
+      assert.equal(preservedLoginOtps[0].userId, null);
+
+      await createLoginOtp(abandonPhone);
+      const rejoinRegistration = await AuthService.verifyOtp({
+        phone: abandonPhone.replace(/^\+91/, ""),
+        countryCode: "+91",
+        otp: "1234",
+      });
+      ownedUserIds.push(rejoinRegistration.user.id);
+      assert.equal(rejoinRegistration.isNewUser, true);
     } finally {
       const { inArray, like } = await import("drizzle-orm");
       if (ownedUserIds.length > 0) {

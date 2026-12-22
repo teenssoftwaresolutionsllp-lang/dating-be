@@ -18,6 +18,7 @@ import matchRoutes from "./routes/match.routes";
 import messageRoutes from "./routes/message.routes";
 import callRoutes from "./routes/call.routes";
 import userRoutes from "./routes/user.routes";
+import supportRoutes from "./routes/support.routes";
 import { notFoundHandler, errorHandler } from "./middleware/error.middleware";
 import { createExpressCorsOptions } from "./config/cors";
 import swaggerDocument from "./swagger";
@@ -85,6 +86,7 @@ app.use("/api/v1/matches", matchRoutes);
 app.use("/api/v1/messages", messageRoutes);
 app.use("/api/v1/calls", callRoutes);
 app.use("/api/v1/users", userRoutes);
+app.use("/api/v1/support", supportRoutes);
 
 // Error handling
 app.use(notFoundHandler);

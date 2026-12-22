@@ -15,6 +15,7 @@ export interface RateLimiterOptions {
   maxRequests: number;
   message?: string;
   keyBy?: RateLimitKeyStrategy;
+  keyGenerator?: (req: Request) => string;
   store?: RateLimitStore;
   now?: () => number;
 }
@@ -43,19 +44,29 @@ function resolveKey(req: Request, keyPrefix: string, keyBy: RateLimitKeyStrategy
 /**
  * Create a distributed rate limiter middleware backed by RateLimitStore.
  */
+export function getDeviceRateLimitKey(req: Request): string {
+  const deviceId =
+    (req.headers["x-device-id"] as string | undefined)?.trim() ||
+    resolveClientIp(req);
+  return `dev:${sanitizeKeySegment(deviceId)}`;
+}
+
 export function createRateLimiter({
   keyPrefix,
   windowSeconds,
   maxRequests,
   message = "Too many requests. Please try again later.",
   keyBy = "ip",
+  keyGenerator,
   store,
   now,
 }: RateLimiterOptions): RequestHandler {
   const customStore = store ?? (now ? new InMemoryRateLimitStore(now) : undefined);
   return async (req: Request, res: Response, next: NextFunction) => {
     const activeStore = customStore ?? getDefaultRateLimitStore();
-    const key = resolveKey(req, keyPrefix, keyBy);
+    const key = keyGenerator
+      ? `${keyPrefix}:${sanitizeKeySegment(keyGenerator(req))}`
+      : resolveKey(req, keyPrefix, keyBy);
 
     try {
       const result = await activeStore.consume(key, windowSeconds, maxRequests);
@@ -139,6 +150,24 @@ export const callInitiateUserLimiter = createRateLimiter({
   maxRequests: 10,
   keyBy: "user",
   message: "Too many call attempts. Please wait a moment before calling again.",
+});
+
+export const otpSendDeviceLimiter = createRateLimiter({
+  keyPrefix: "otp-send-dev",
+  windowSeconds: OTP_CONFIG.IP_SEND_WINDOW_SECONDS,
+  maxRequests: OTP_CONFIG.IP_SEND_MAX_REQUESTS,
+  keyGenerator: getDeviceRateLimitKey,
+  message:
+    "Too many OTP requests from this device. Please wait before trying again.",
+});
+
+export const otpVerifyDeviceLimiter = createRateLimiter({
+  keyPrefix: "otp-verify-dev",
+  windowSeconds: OTP_CONFIG.IP_VERIFY_WINDOW_SECONDS,
+  maxRequests: OTP_CONFIG.IP_VERIFY_MAX_REQUESTS,
+  keyGenerator: getDeviceRateLimitKey,
+  message:
+    "Too many OTP verification attempts from this device. Please wait before trying again.",
 });
 
 export const accountDeactivateUserLimiter = createRateLimiter({

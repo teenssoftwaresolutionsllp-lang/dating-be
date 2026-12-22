@@ -13,7 +13,7 @@ const isCloudDb =
 
 export const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  ssl: isCloudDb ? { rejectUnauthorized: false } : undefined,
+  ssl: isCloudDb ? { rejectUnauthorized: true } : undefined,
 });
 
 export const db = drizzle(pool, {

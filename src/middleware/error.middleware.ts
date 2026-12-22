@@ -38,13 +38,7 @@ export const errorHandler: ErrorRequestHandler = (
   res: Response,
   _next: NextFunction
 ) => {
-  console.error("[API Error]", {
-    method: _req.method,
-    path: _req.originalUrl,
-    message: err.message,
-    code: err.code,
-    stack: err.stack,
-  });
+  console.error("💥 Unhandled Error:", err);
 
   const statusCode =
     err.statusCode ||

@@ -1,5 +1,6 @@
 import type { Request, Response } from "express";
 import MatchService from "../services/match.service";
+import { SocketService } from "../services/socket.service";
 import ApiResponse from "../utils/response";
 import type { SwipeDirection } from "../types/index";
 
@@ -344,6 +345,14 @@ export class MatchController {
     }
 
     await MatchService.blockUser(userId, targetUserId.trim());
+    SocketService.emitToUser(userId, "relationship_changed", {
+      otherUserId: targetUserId.trim(),
+      action: "blocked",
+    });
+    SocketService.emitToUser(targetUserId.trim(), "relationship_changed", {
+      otherUserId: userId,
+      action: "blocked",
+    });
 
     return ApiResponse.success(res, {
       statusCode: 200,
@@ -399,6 +408,14 @@ export class MatchController {
     }
 
     await MatchService.unblockUser(userId, targetUserId.trim());
+    SocketService.emitToUser(userId, "relationship_changed", {
+      otherUserId: targetUserId.trim(),
+      action: "unblocked",
+    });
+    SocketService.emitToUser(targetUserId.trim(), "relationship_changed", {
+      otherUserId: userId,
+      action: "unblocked",
+    });
 
     return ApiResponse.success(res, {
       statusCode: 200,

@@ -2,6 +2,10 @@ import { Server as HttpServer } from "http";
 import { Server, Socket } from "socket.io";
 import { verifyAccessToken } from "../utils/jwt";
 import { maskPhoneNumbersInText } from "../utils/messageMasking";
+import { db } from "../db/index";
+import { calls } from "../db/schema";
+import { and, eq, inArray } from "drizzle-orm";
+import { areUsersBlocked, hasActiveMatch } from "./block.service";
 
 export interface AuthenticatedSocket extends Socket {
   userId?: string;
@@ -101,32 +105,39 @@ export class SocketService {
           const { recipientId, message, conversationId } = payload;
           if (!recipientId || !message) return;
 
-          const messageType = message?.messageType ?? "text";
-          let safeMessage = message;
-          if (messageType === "text" && typeof message?.content === "string") {
-            const masked = maskPhoneNumbersInText(message.content);
-            if (masked.wasMasked) {
-              safeMessage = {
-                ...message,
-                content: masked.maskedText,
-                metadata: {
-                  ...(typeof message.metadata === "object" && message.metadata
-                    ? message.metadata
-                    : {}),
-                  containsMaskedContact: true,
-                  maskReason: masked.reasons[0],
-                },
-              };
-            }
-          }
+          void areUsersBlocked(userId, recipientId)
+            .then(async (isBlocked) => {
+              if (isBlocked || !(await hasActiveMatch(userId, recipientId))) {
+                return;
+              }
 
-          // Dispatch to recipient's personal inbox room
-          this.io?.to(`user:${recipientId}`).emit("new_message", safeMessage);
+              const messageType = message?.messageType ?? "text";
+              let safeMessage = message;
+              if (messageType === "text" && typeof message?.content === "string") {
+                const masked = maskPhoneNumbersInText(message.content);
+                if (masked.wasMasked) {
+                  safeMessage = {
+                    ...message,
+                    content: masked.maskedText,
+                    metadata: {
+                      ...(typeof message.metadata === "object" && message.metadata
+                        ? message.metadata
+                        : {}),
+                      containsMaskedContact: true,
+                      maskReason: masked.reasons[0],
+                    },
+                  };
+                }
+              }
 
-          // If conversationId provided, also emit to that room
-          if (conversationId) {
-            socket.to(`conv:${conversationId}`).emit("new_message", safeMessage);
-          }
+              this.io?.to(`user:${recipientId}`).emit("new_message", safeMessage);
+              if (conversationId) {
+                socket.to(`conv:${conversationId}`).emit("new_message", safeMessage);
+              }
+            })
+            .catch((error) => {
+              console.error("[WebSocket] Could not verify message block status:", error);
+            });
         }
       );
 
@@ -135,11 +146,19 @@ export class SocketService {
         "typing_start",
         (data: { recipientId: string; conversationId?: string }) => {
           if (data?.recipientId) {
-            this.io?.to(`user:${data.recipientId}`).emit("user_typing", {
-              userId,
-              conversationId: data.conversationId,
-              isTyping: true,
-            });
+            void areUsersBlocked(userId, data.recipientId)
+              .then(async (isBlocked) => {
+                if (!isBlocked && await hasActiveMatch(userId, data.recipientId)) {
+                  this.io?.to(`user:${data.recipientId}`).emit("user_typing", {
+                    userId,
+                    conversationId: data.conversationId,
+                    isTyping: true,
+                  });
+                }
+              })
+              .catch((error) => {
+                console.error("[WebSocket] Could not verify typing block status:", error);
+              });
           }
         }
       );
@@ -148,11 +167,19 @@ export class SocketService {
         "typing_stop",
         (data: { recipientId: string; conversationId?: string }) => {
           if (data?.recipientId) {
-            this.io?.to(`user:${data.recipientId}`).emit("user_typing", {
-              userId,
-              conversationId: data.conversationId,
-              isTyping: false,
-            });
+            void areUsersBlocked(userId, data.recipientId)
+              .then(async (isBlocked) => {
+                if (!isBlocked && await hasActiveMatch(userId, data.recipientId)) {
+                  this.io?.to(`user:${data.recipientId}`).emit("user_typing", {
+                    userId,
+                    conversationId: data.conversationId,
+                    isTyping: false,
+                  });
+                }
+              })
+              .catch((error) => {
+                console.error("[WebSocket] Could not verify typing block status:", error);
+              });
           }
         }
       );
@@ -171,12 +198,37 @@ export class SocketService {
           const { receiverId } = callData;
           if (!receiverId) return;
 
-          console.log(`[WebSocket] Call signal from ${userId} to ${receiverId}`);
-          this.io?.to(`user:${receiverId}`).emit("incoming_call", {
-            ...callData,
-            callerId: userId,
-            event: "INCOMING_CALL",
-          });
+          void areUsersBlocked(userId, receiverId)
+            .then(async (isBlocked) => {
+              if (
+                isBlocked ||
+                !(await hasActiveMatch(userId, receiverId))
+              ) {
+                return;
+              }
+              const [activeCall] = await db
+                .select({ id: calls.id })
+                .from(calls)
+                .where(
+                  and(
+                    eq(calls.id, callData.callId),
+                    eq(calls.callerId, userId),
+                    eq(calls.receiverId, receiverId),
+                    inArray(calls.status, ["ringing", "accepted"]),
+                  ),
+                )
+                .limit(1);
+              if (!activeCall) return;
+              console.log(`[WebSocket] Call signal from ${userId} to ${receiverId}`);
+              this.io?.to(`user:${receiverId}`).emit("incoming_call", {
+                ...callData,
+                callerId: userId,
+                event: "INCOMING_CALL",
+              });
+            })
+            .catch((error) => {
+              console.error("[WebSocket] Could not verify call block status:", error);
+            });
         }
       );
 

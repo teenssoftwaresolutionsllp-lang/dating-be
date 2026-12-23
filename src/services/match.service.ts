@@ -44,6 +44,8 @@ import {
 } from "../utils/trustScore";
 import { sendPushNotification } from "./notification.service";
 import { SocketService } from "./socket.service";
+import { getBlockedUserIds } from "./block.service";
+import { endCallsBetweenUsers } from "./call-blocking.service";
 import {
   UNLIMITED_DISTANCE_KM,
   calculateDistanceKm,
@@ -656,6 +658,13 @@ export class MatchService {
       throw error;
     }
 
+    if ((await getBlockedUserIds(userId)).includes(targetUserId)) {
+      const error = new Error("This user is unavailable") as AppError;
+      error.statusCode = 403;
+      error.code = "USER_BLOCKED";
+      throw error;
+    }
+
     // Verify target user exists
     const [targetUser] = await db
       .select({ id: users.id, status: users.status })
@@ -756,7 +765,12 @@ export class MatchService {
         if (existingMatch.status !== "active") {
           await db
             .update(matches)
-            .set({ status: "active", matchedAt: new Date() })
+            .set({
+              status: "active",
+              matchedAt: new Date(),
+              unmatchedAt: null,
+              unmatchedBy: null,
+            })
             .where(eq(matches.id, existingMatch.id));
         }
 
@@ -910,7 +924,7 @@ export class MatchService {
     limit: number;
   }> {
     // 1. Fetch active matches where current user is user1 or user2
-    const activeMatches = await db
+    const activeMatchRows = await db
       .select()
       .from(matches)
       .where(
@@ -922,6 +936,12 @@ export class MatchService {
       .orderBy(desc(matches.matchedAt))
       .limit(limit)
       .offset((page - 1) * limit);
+    const blockedUserIds = new Set(await getBlockedUserIds(userId));
+    const activeMatches = activeMatchRows.filter((match) =>
+      !blockedUserIds.has(
+        match.user1Id === userId ? match.user2Id : match.user1Id,
+      ),
+    );
 
     if (activeMatches.length === 0) {
       return { items: [], total: 0, page, limit };
@@ -1102,6 +1122,7 @@ export class MatchService {
     page?: number;
     limit?: number;
   }) {
+    const blockedUserIds = await getBlockedUserIds(userId);
     const receivedSwipes = await db
       .select({
         swiperId: swipes.userId,
@@ -1114,6 +1135,9 @@ export class MatchService {
         and(
           eq(swipes.targetUserId, userId),
           or(eq(swipes.action, "like"), eq(swipes.action, "superlike")),
+          blockedUserIds.length > 0
+            ? notInArray(swipes.userId, blockedUserIds)
+            : undefined,
         ),
       )
       .orderBy(desc(swipes.createdAt))
@@ -1288,32 +1312,57 @@ export class MatchService {
       throw error;
     }
 
-    const [existingBlock] = await db
-      .select()
-      .from(blocks)
-      .where(
-        and(eq(blocks.userId, userId), eq(blocks.blockedUserId, targetUserId)),
-      );
-
-    if (!existingBlock) {
-      await db.insert(blocks).values({
-        userId,
-        blockedUserId: targetUserId,
-      });
-    }
-
-    // If active match exists, mark it unmatched
     const user1Id = userId < targetUserId ? userId : targetUserId;
     const user2Id = userId < targetUserId ? targetUserId : userId;
 
-    await db
-      .update(matches)
-      .set({
-        status: "unmatched",
-        unmatchedBy: userId,
-        unmatchedAt: new Date(),
-      })
-      .where(and(eq(matches.user1Id, user1Id), eq(matches.user2Id, user2Id)));
+    await db.transaction(async (tx) => {
+      const [existingBlock] = await tx
+        .select({ id: blocks.id })
+        .from(blocks)
+        .where(
+          and(eq(blocks.userId, userId), eq(blocks.blockedUserId, targetUserId)),
+        )
+        .limit(1);
+
+      if (!existingBlock) {
+        await tx.insert(blocks).values({
+          userId,
+          blockedUserId: targetUserId,
+        });
+      }
+
+      await tx
+        .update(matches)
+        .set({
+          status: "unmatched",
+          unmatchedBy: userId,
+          unmatchedAt: new Date(),
+        })
+        .where(and(eq(matches.user1Id, user1Id), eq(matches.user2Id, user2Id)));
+
+      // Keep the pair unmatched after unblocking, even if they had never matched before.
+      await tx
+        .insert(matches)
+        .values({
+          user1Id,
+          user2Id,
+          status: "unmatched",
+          unmatchedBy: userId,
+          unmatchedAt: new Date(),
+        })
+        .onConflictDoNothing();
+
+      await tx
+        .delete(swipes)
+        .where(
+          or(
+            and(eq(swipes.userId, userId), eq(swipes.targetUserId, targetUserId)),
+            and(eq(swipes.userId, targetUserId), eq(swipes.targetUserId, userId)),
+          ),
+        );
+    });
+
+    await endCallsBetweenUsers(userId, targetUserId);
   }
 
   /**
@@ -1374,19 +1423,40 @@ export class MatchService {
    * 7c. UNBLOCK A USER
    */
   static async unblockUser(userId: string, targetUserId: string): Promise<void> {
-    const deleted = await db
-      .delete(blocks)
-      .where(
-        and(eq(blocks.userId, userId), eq(blocks.blockedUserId, targetUserId)),
-      )
-      .returning({ id: blocks.id });
+    const user1Id = userId < targetUserId ? userId : targetUserId;
+    const user2Id = userId < targetUserId ? targetUserId : userId;
 
-    if (deleted.length === 0) {
-      const error = new Error("Blocked user not found") as AppError;
-      error.statusCode = 404;
-      error.code = "BLOCK_NOT_FOUND";
-      throw error;
-    }
+    await db.transaction(async (tx) => {
+      const deleted = await tx
+        .delete(blocks)
+        .where(
+          and(eq(blocks.userId, userId), eq(blocks.blockedUserId, targetUserId)),
+        )
+        .returning({ id: blocks.id });
+
+      if (deleted.length === 0) {
+        const error = new Error("Blocked user not found") as AppError;
+        error.statusCode = 404;
+        error.code = "BLOCK_NOT_FOUND";
+        throw error;
+      }
+
+      // Move the chat/call history cutoff forward without reactivating the match.
+      await tx
+        .update(matches)
+        .set({
+          status: "unmatched",
+          matchedAt: new Date(),
+          unmatchedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(matches.user1Id, user1Id),
+            eq(matches.user2Id, user2Id),
+            eq(matches.status, "unmatched"),
+          ),
+        );
+    });
   }
 
   /**
@@ -1401,6 +1471,7 @@ export class MatchService {
     page?: number;
     limit?: number;
   }) {
+    const blockedUserIds = await getBlockedUserIds(userId);
     const sentSwipes = await db
       .select({
         targetUserId: swipes.targetUserId,
@@ -1412,6 +1483,9 @@ export class MatchService {
         and(
           eq(swipes.userId, userId),
           or(eq(swipes.action, "like"), eq(swipes.action, "superlike")),
+          blockedUserIds.length > 0
+            ? notInArray(swipes.targetUserId, blockedUserIds)
+            : undefined,
         ),
       )
       .orderBy(desc(swipes.createdAt))

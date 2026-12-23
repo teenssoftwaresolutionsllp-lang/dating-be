@@ -15,6 +15,7 @@ import { eq, and, or, desc, lt, gt, inArray } from "drizzle-orm";
 import { AgoraService } from "../services/agora.service";
 import { sendCallPushNotification } from "../services/notification.service";
 import { SocketService } from "../services/socket.service";
+import { areUsersBlocked, getBlockedUserIds } from "../services/block.service";
 import ApiResponse from "../utils/response";
 
 function userIdToAgoraUid(userId: string, salt: number = 0): number {
@@ -264,6 +265,35 @@ export class CallController {
       });
     }
 
+    if (await areUsersBlocked(callerId, receiverId)) {
+      return ApiResponse.error(res, {
+        statusCode: 403,
+        message: "This user is unavailable",
+        code: "USER_BLOCKED",
+      });
+    }
+
+    const user1Id = callerId < receiverId ? callerId : receiverId;
+    const user2Id = callerId < receiverId ? receiverId : callerId;
+    const [activeMatch] = await db
+      .select({ id: matches.id })
+      .from(matches)
+      .where(
+        and(
+          eq(matches.user1Id, user1Id),
+          eq(matches.user2Id, user2Id),
+          eq(matches.status, "active"),
+        ),
+      )
+      .limit(1);
+    if (!activeMatch) {
+      return ApiResponse.error(res, {
+        statusCode: 403,
+        message: "A fresh match is required before calling",
+        code: "MATCH_REQUIRED",
+      });
+    }
+
     // Check if receiver is already busy in an active call
     const [busyCall] = await db
       .select({ id: calls.id })
@@ -334,6 +364,18 @@ export class CallController {
         startedAt: new Date(),
       })
       .returning();
+
+    if (await areUsersBlocked(callerId, receiverId)) {
+      await db
+        .update(calls)
+        .set({ status: "ended", endedAt: new Date(), updatedAt: new Date() })
+        .where(eq(calls.id, newCall.id));
+      return ApiResponse.error(res, {
+        statusCode: 403,
+        message: "This user is unavailable",
+        code: "USER_BLOCKED",
+      });
+    }
 
     // Sync call event to conversation message
     await CallController.syncCallToConversationMessage({
@@ -498,6 +540,13 @@ export class CallController {
       });
     }
 
+    if (await areUsersBlocked(userId, incomingCall.callerId)) {
+      return ApiResponse.success(res, {
+        data: null,
+        message: "No active incoming calls",
+      });
+    }
+
     // Fetch caller's profile info
     const [callerProfile] = await db
       .select({
@@ -576,7 +625,19 @@ export class CallController {
       });
     }
 
-    if (callRecord.status === "ended" || callRecord.status === "rejected") {
+    if (await areUsersBlocked(callRecord.callerId, callRecord.receiverId)) {
+      return ApiResponse.error(res, {
+        statusCode: 403,
+        message: "This call is unavailable",
+        code: "USER_BLOCKED",
+      });
+    }
+
+    if (
+      callRecord.status === "ended" ||
+      callRecord.status === "rejected" ||
+      callRecord.status === "missed"
+    ) {
       return ApiResponse.error(res, {
         statusCode: 400,
         message: `Call has already ${callRecord.status}`,
@@ -712,6 +773,14 @@ export class CallController {
       });
     }
 
+    if (callRecord.callerId !== userId && callRecord.receiverId !== userId) {
+      return ApiResponse.error(res, {
+        statusCode: 403,
+        message: "You are not authorized to end this call",
+        code: "FORBIDDEN",
+      });
+    }
+
     // Calculate final duration: explicitly passed, or calculated from startedAt if call was accepted
     let finalDuration = Math.max(0, Number(durationSeconds) || 0);
     if (finalDuration === 0 && callRecord.startedAt && callRecord.status === "accepted") {
@@ -769,7 +838,16 @@ export class CallController {
    * Poll or check current call status
    */
   static async getCallStatus(req: Request, res: Response): Promise<Response> {
+    const userId = req.user?.id;
     const callId = String(req.params.callId);
+
+    if (!userId) {
+      return ApiResponse.error(res, {
+        statusCode: 401,
+        message: "Unauthorized",
+        code: "UNAUTHORIZED",
+      });
+    }
 
     const [callRecord] = await db
       .select()
@@ -782,6 +860,14 @@ export class CallController {
         statusCode: 404,
         message: "Call not found",
         code: "NOT_FOUND",
+      });
+    }
+
+    if (callRecord.callerId !== userId && callRecord.receiverId !== userId) {
+      return ApiResponse.error(res, {
+        statusCode: 403,
+        message: "You are not authorized to view this call",
+        code: "FORBIDDEN",
       });
     }
 
@@ -827,14 +913,44 @@ export class CallController {
       });
     }
 
+    // matchedAt is also the history cutoff after a block is lifted.
+    const matchRows = await db
+      .select({
+        user1Id: matches.user1Id,
+        user2Id: matches.user2Id,
+        matchedAt: matches.matchedAt,
+      })
+      .from(matches)
+      .where(
+        or(eq(matches.user1Id, userId), eq(matches.user2Id, userId)),
+      );
+    const blockedUserIds = new Set(await getBlockedUserIds(userId));
+    const activeMatchAtByPartnerId = new Map(
+      matchRows
+        .filter((match) =>
+          !blockedUserIds.has(
+            match.user1Id === userId ? match.user2Id : match.user1Id,
+          ),
+        )
+        .map((match) => [
+          match.user1Id === userId ? match.user2Id : match.user1Id,
+          match.matchedAt,
+        ]),
+    );
     const userCalls = await db
       .select()
       .from(calls)
       .where(or(eq(calls.callerId, userId), eq(calls.receiverId, userId)))
       .orderBy(desc(calls.createdAt))
       .limit(60);
+    const visibleCalls = userCalls.filter((call) => {
+      const partnerId =
+        call.callerId === userId ? call.receiverId : call.callerId;
+      const matchedAt = activeMatchAtByPartnerId.get(partnerId);
+      return matchedAt !== undefined && call.createdAt >= matchedAt;
+    });
 
-    if (userCalls.length === 0) {
+    if (visibleCalls.length === 0) {
       return ApiResponse.success(res, {
         data: [],
         message: "No calls found",
@@ -843,7 +959,7 @@ export class CallController {
 
     const partnerIds = Array.from(
       new Set(
-        userCalls.map((c) => (c.callerId === userId ? c.receiverId : c.callerId))
+        visibleCalls.map((c) => (c.callerId === userId ? c.receiverId : c.callerId))
       )
     );
 
@@ -871,7 +987,7 @@ export class CallController {
     const profileMap = new Map(partnerProfiles.map((p) => [p.userId, p.name]));
     const photoMap = new Map(partnerPhotos.map((p) => [p.userId, p.url]));
 
-    const history = userCalls.map((c) => {
+    const history = visibleCalls.map((c) => {
       const isCaller = c.callerId === userId;
       const partnerId = isCaller ? c.receiverId : c.callerId;
       return {

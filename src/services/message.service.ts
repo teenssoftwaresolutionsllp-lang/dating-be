@@ -16,11 +16,13 @@ import {
   count,
   desc,
   eq,
+  gte,
   inArray,
   isNull,
   ne,
   or,
 } from "drizzle-orm";
+import { areUsersBlocked, getBlockedUserIds } from "./block.service";
 import type {
   AppError,
   SendMessageParams,
@@ -46,6 +48,7 @@ const findConversation = async (userId: string, otherUserId: string) => {
       conversationId: conversations.id,
       matchId: matches.id,
       matchStatus: matches.status,
+      matchedAt: matches.matchedAt,
     })
     .from(conversationMembers)
     .innerJoin(
@@ -84,6 +87,13 @@ export class MessageService {
       const error = new Error("Cannot send a message to yourself") as AppError;
       error.statusCode = 400;
       error.code = "INVALID_MESSAGE_TARGET";
+      throw error;
+    }
+
+    if (await areUsersBlocked(senderId, receiverId)) {
+      const error = new Error("This conversation is unavailable.") as AppError;
+      error.statusCode = 403;
+      error.code = "USER_BLOCKED";
       throw error;
     }
 
@@ -325,6 +335,20 @@ export class MessageService {
   }: GetConversationParams): Promise<ConversationHistory> {
     const currentPage = Math.max(1, page);
     const pageLimit = Math.min(100, Math.max(1, limit));
+    if (await areUsersBlocked(userId, otherUserId)) {
+      return {
+        items: [],
+        total: 0,
+        page: currentPage,
+        limit: pageLimit,
+        totalPages: 0,
+        matchId: null,
+        isMatched: false,
+        messagesRemaining: 0,
+        isUnavailable: false,
+      };
+    }
+
     const [partnerAccount] = await db
       .select({ id: users.id, status: users.status })
       .from(users)
@@ -365,6 +389,7 @@ export class MessageService {
     const messageFilter = and(
       eq(messages.conversationId, conversation.conversationId),
       isNull(messages.deletedAt),
+      gte(messages.createdAt, conversation.matchedAt),
     );
     const [{ total }] = await db
       .select({ total: count() })
@@ -427,6 +452,7 @@ export class MessageService {
         and(
           eq(messages.conversationId, conversation.conversationId),
           eq(messages.senderId, userId),
+          gte(messages.createdAt, conversation.matchedAt),
         ),
       );
 
@@ -453,12 +479,15 @@ export class MessageService {
   static async getConversations(
     userId: string,
   ): Promise<ConversationSummary[]> {
-    const memberships = await db
+    const membershipRows = await db
       .select({
         conversationId: conversationMembers.conversationId,
         updatedAt: conversations.updatedAt,
         matchId: matches.id,
         matchStatus: matches.status,
+        matchedAt: matches.matchedAt,
+        user1Id: matches.user1Id,
+        user2Id: matches.user2Id,
       })
       .from(conversationMembers)
       .innerJoin(
@@ -472,6 +501,15 @@ export class MessageService {
           inArray(matches.status, ["active", "pending"]),
         ),
       );
+
+    const blockedUserIds = new Set(await getBlockedUserIds(userId));
+    const memberships = membershipRows.filter((membership) =>
+      !blockedUserIds.has(
+        membership.user1Id === userId
+          ? membership.user2Id
+          : membership.user1Id,
+      ),
+    );
 
     if (memberships.length === 0) return [];
 
@@ -525,14 +563,15 @@ export class MessageService {
         .where(inArray(profilePhotos.userId, partnerIds))
         .orderBy(desc(profilePhotos.isPrimary), profilePhotos.displayOrder),
       Promise.all(
-        conversationIds.map((conversationId) =>
+        memberships.map((membership) =>
           db
             .select()
             .from(messages)
             .where(
               and(
-                eq(messages.conversationId, conversationId),
+                eq(messages.conversationId, membership.conversationId),
                 isNull(messages.deletedAt),
+                gte(messages.createdAt, membership.matchedAt),
               ),
             )
             .orderBy(desc(messages.createdAt))
@@ -558,6 +597,14 @@ export class MessageService {
             isNull(messages.deletedAt),
             ne(messages.senderId, userId),
             isNull(messageReads.messageId),
+            or(
+              ...memberships.map((membership) =>
+                and(
+                  eq(messages.conversationId, membership.conversationId),
+                  gte(messages.createdAt, membership.matchedAt),
+                ),
+              ),
+            ),
           ),
         )
         .groupBy(messages.conversationId),
@@ -571,6 +618,14 @@ export class MessageService {
           and(
             inArray(messages.conversationId, conversationIds),
             eq(messages.senderId, userId),
+            or(
+              ...memberships.map((membership) =>
+                and(
+                  eq(messages.conversationId, membership.conversationId),
+                  gte(messages.createdAt, membership.matchedAt),
+                ),
+              ),
+            ),
           ),
         )
         .groupBy(messages.conversationId),
@@ -598,7 +653,7 @@ export class MessageService {
         unreadCounts.find(
           (record) => record.conversationId === membership.conversationId,
         )?.unreadCount ?? 0;
-      const lastActivityAt = latestMessage?.createdAt ?? membership.updatedAt;
+      const lastActivityAt = latestMessage?.createdAt ?? membership.matchedAt;
       const isUnavailable = !account || account.status !== "active";
 
       return [
@@ -664,6 +719,13 @@ export class MessageService {
       const error = new Error("Cannot like yourself") as AppError;
       error.statusCode = 400;
       error.code = "INVALID_MATCH_TARGET";
+      throw error;
+    }
+
+    if (await areUsersBlocked(userId, partnerId)) {
+      const error = new Error("This conversation is unavailable.") as AppError;
+      error.statusCode = 403;
+      error.code = "USER_BLOCKED";
       throw error;
     }
 
@@ -756,10 +818,13 @@ export class MessageService {
     otherUserId: string,
     knownConversationId?: string,
   ): Promise<{ conversationId: string | null; markedCount: number }> {
-    const conversationId =
-      knownConversationId ?? (await findConversation(userId, otherUserId))?.conversationId;
+    const conversation = await findConversation(userId, otherUserId);
+    const conversationId = knownConversationId ?? conversation?.conversationId;
     if (!conversationId) {
       return { conversationId: null, markedCount: 0 };
+    }
+    if (!conversation) {
+      return { conversationId, markedCount: 0 };
     }
 
     const unreadRows = await db
@@ -778,6 +843,7 @@ export class MessageService {
           isNull(messages.deletedAt),
           ne(messages.senderId, userId),
           isNull(messageReads.messageId),
+          gte(messages.createdAt, conversation.matchedAt),
         ),
       );
 

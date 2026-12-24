@@ -14,6 +14,15 @@ const isCloudDb =
 export const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: isCloudDb ? { rejectUnauthorized: false } : undefined,
+  max: 20,
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 10000,
+  keepAlive: true,
+  keepAliveInitialDelayMillis: 10000,
+});
+
+pool.on("error", (error) => {
+  console.error("[DatabasePool] Idle client connection error:", error.message);
 });
 
 export const db = drizzle(pool, {

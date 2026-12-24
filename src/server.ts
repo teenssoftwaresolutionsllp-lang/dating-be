@@ -1,6 +1,5 @@
 import "dotenv/config";
 import http from "http";
-
 import app from "./app";
 import { startAccountCleanupScheduler } from "./services/account-cleanup.scheduler";
 import { SocketService } from "./services/socket.service";

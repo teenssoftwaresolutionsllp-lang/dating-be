@@ -5,7 +5,12 @@ import {
   OTP_CONFIG,
   OTP_PURPOSES,
 } from "../config/constants";
-import { generateOTP, sendSmsOTP } from "../utils/otp";
+import {
+  generateOTP,
+  getDemoReviewerOtp,
+  isDemoReviewerPhone,
+  sendSmsOTP,
+} from "../utils/otp";
 import { generateTokens, verifyRefreshToken } from "../utils/jwt";
 import AuthRepository from "../repositories/auth.repository";
 import AccountRepository from "../repositories/account.repository";
@@ -130,8 +135,11 @@ export class AuthService {
       now,
     );
 
-    // Generate 4-digit OTP
-    const otpCode = generateOTP(OTP_CONFIG.LENGTH);
+    // Generate 4-digit OTP (uses fixed DEMO_REVIEWER_OTP only for the single allowlisted reviewer phone)
+    const demoOtp = isDemoReviewerPhone(localPhone, countryCode)
+      ? getDemoReviewerOtp()
+      : null;
+    const otpCode = demoOtp ?? generateOTP(OTP_CONFIG.LENGTH);
 
     const expiresAt = new Date(
       now.getTime() + OTP_CONFIG.EXPIRY_MINUTES * 60 * 1000,
@@ -299,8 +307,11 @@ export class AuthService {
       now,
     );
 
-    // Generate a fresh 4-digit OTP
-    const otpCode = generateOTP(OTP_CONFIG.LENGTH);
+    // Generate a fresh 4-digit OTP (uses fixed DEMO_REVIEWER_OTP only for the single allowlisted reviewer phone)
+    const demoOtp = isDemoReviewerPhone(localPhone, countryCode)
+      ? getDemoReviewerOtp()
+      : null;
+    const otpCode = demoOtp ?? generateOTP(OTP_CONFIG.LENGTH);
     const codeHash = AuthService.hashOtp(otpCode);
     const expiresAt = new Date(
       now.getTime() + OTP_CONFIG.EXPIRY_MINUTES * 60 * 1000,

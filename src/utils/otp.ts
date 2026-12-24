@@ -40,6 +40,40 @@ export const normalizePhone = (phone: string | number): string => {
 };
 
 /**
+ * Returns the configured demo reviewer OTP if BOTH DEMO_REVIEWER_PHONE
+ * and DEMO_REVIEWER_OTP are set in environment variables.
+ */
+export const getDemoReviewerOtp = (): string | null => {
+  const demoPhone = normalizePhone(process.env.DEMO_REVIEWER_PHONE || "");
+  const demoOtp = process.env.DEMO_REVIEWER_OTP?.trim() || "";
+  if (!demoPhone || !demoOtp) return null;
+  return demoOtp;
+};
+
+/**
+ * Returns true only when the given phone matches the single DEMO_REVIEWER_PHONE
+ * allowlisted for Google Play / App Store review (and DEMO_REVIEWER_OTP is set).
+ */
+export const isDemoReviewerPhone = (
+  phone: string | number,
+  countryCode: string = "+91",
+): boolean => {
+  const demoRaw = normalizePhone(process.env.DEMO_REVIEWER_PHONE || "");
+  const demoOtp = process.env.DEMO_REVIEWER_OTP?.trim() || "";
+  if (!demoRaw || !demoOtp) return false;
+
+  const ccDigits = normalizePhone(countryCode) || "91";
+  const normalizeLocal = (digits: string): string =>
+    digits.startsWith(ccDigits) && digits.length > 10
+      ? digits.slice(ccDigits.length)
+      : digits;
+
+  const incomingLocal = normalizeLocal(normalizePhone(phone));
+  const demoLocal = normalizeLocal(demoRaw);
+  return Boolean(incomingLocal) && incomingLocal === demoLocal;
+};
+
+/**
  * Dispatch SMS OTP via MSG91 (or simulation fallback if keys missing)
  * @param options { phone, countryCode, otp }
  */
@@ -51,6 +85,14 @@ export const sendSmsOTP = async ({
   const cleanPhone = normalizePhone(phone);
   const cleanCc = normalizePhone(countryCode) || "91";
   const fullPhone = `${cleanCc}${cleanPhone}`;
+
+  // Skip real SMS dispatch for the single allowlisted Play Store / App Store reviewer number
+  if (isDemoReviewerPhone(cleanPhone, cleanCc)) {
+    return {
+      success: true,
+      sentTo: `+${fullPhone}`,
+    };
+  }
 
   const authKey = process.env.MSG91_AUTH_KEY?.trim();
   const templateId = process.env.MSG91_TEMPLATE_ID?.trim();

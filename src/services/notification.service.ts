@@ -234,12 +234,15 @@ export async function sendCallPushNotification({
         },
       });
 
-      // Cleanup stale or invalid FCM tokens only
+      // Cleanup stale or invalid FCM tokens and log exact error reasons
       if (response.failureCount > 0) {
         const invalidTokens: string[] = [];
         response.responses.forEach((resp: SendResponse, idx: number) => {
           if (!resp.success && resp.error) {
             const errCode = resp.error.code;
+            console.warn(
+              `[NotificationService] Call FCM error (${errCode}): ${resp.error.message} [token=${fcmTokens[idx]?.slice(0, 16)}...]`
+            );
             if (
               errCode === "messaging/invalid-registration-token" ||
               errCode === "messaging/registration-token-not-registered"
@@ -329,7 +332,7 @@ export async function sendPushNotification({
         return;
       }
 
-      await getMessaging().sendEachForMulticast({
+      const response = await getMessaging().sendEachForMulticast({
         tokens: fcmTokens,
         notification: {
           title,
@@ -344,6 +347,10 @@ export async function sendPushNotification({
           },
         },
         apns: {
+          headers: {
+            "apns-priority": "10",
+            "apns-push-type": "alert",
+          },
           payload: {
             aps: {
               sound: "default",
@@ -352,6 +359,33 @@ export async function sendPushNotification({
           },
         },
       });
+
+      if (response.failureCount > 0) {
+        const invalidTokens: string[] = [];
+        response.responses.forEach((resp: SendResponse, idx: number) => {
+          if (!resp.success && resp.error) {
+            const errCode = resp.error.code;
+            console.warn(
+              `[NotificationService] Push FCM error (${errCode}): ${resp.error.message} [token=${fcmTokens[idx]?.slice(0, 16)}...]`
+            );
+            if (
+              errCode === "messaging/invalid-registration-token" ||
+              errCode === "messaging/registration-token-not-registered"
+            ) {
+              invalidTokens.push(fcmTokens[idx]);
+            }
+          }
+        });
+
+        if (invalidTokens.length > 0) {
+          await db
+            .delete(userDevices)
+            .where(inArray(userDevices.deviceToken, invalidTokens))
+            .catch((cleanupErr) =>
+              console.warn("[NotificationService] FCM token cleanup failed:", cleanupErr)
+            );
+        }
+      }
     }
   } catch (err) {
     console.warn("[NotificationService] Failed to send push notification:", err);

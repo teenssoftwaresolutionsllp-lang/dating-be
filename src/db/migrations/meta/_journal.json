@@ -22,6 +22,13 @@
       "when": 1797835564254,
       "tag": "0002_add_swipe_seen_at",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1798614000000,
+      "tag": "0003_add_onboarding_completed_at",
+      "breakpoints": true
     }
   ]
 }

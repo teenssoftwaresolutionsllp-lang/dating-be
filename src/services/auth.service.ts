@@ -76,7 +76,7 @@ export class AuthService {
       role: user.role,
       isVerified: user.phoneVerified,
       isActive: user.status === "active",
-      profileCompleted: false,
+      profileCompleted: user.onboardingCompletedAt !== null,
       createdAt: user.createdAt,
       updatedAt: user.updatedAt,
     };

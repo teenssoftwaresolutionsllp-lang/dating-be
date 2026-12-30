@@ -17,6 +17,7 @@ const toSafeUser = (user: {
   authProvider: string;
   lastLoginAt: Date | null;
   lastActiveAt: Date | null;
+  onboardingCompletedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }): SafeUser => ({
@@ -27,7 +28,7 @@ const toSafeUser = (user: {
   preferredLanguage: "en",
   role: user.role,
   isVerified: user.emailVerified || user.phoneVerified,
-  profileCompleted: user.emailVerified || user.phoneVerified,
+  profileCompleted: user.onboardingCompletedAt !== null,
   createdAt: user.createdAt,
   updatedAt: user.updatedAt,
 });
@@ -67,6 +68,7 @@ export const authenticate = async (
           authProvider: users.authProvider,
           lastLoginAt: users.lastLoginAt,
           lastActiveAt: users.lastActiveAt,
+          onboardingCompletedAt: users.onboardingCompletedAt,
           createdAt: users.createdAt,
           updatedAt: users.updatedAt,
         })
@@ -155,6 +157,7 @@ export const optionalAuth = async (
             authProvider: users.authProvider,
             lastLoginAt: users.lastLoginAt,
             lastActiveAt: users.lastActiveAt,
+            onboardingCompletedAt: users.onboardingCompletedAt,
             createdAt: users.createdAt,
             updatedAt: users.updatedAt,
           })

@@ -299,6 +299,7 @@ export class MatchService {
       .where(
         and(
           eq(users.status, "active"),
+          isNotNull(users.onboardingCompletedAt),
           isNotNull(profiles.name),
           isNotNull(profiles.gender),
           isNotNull(profiles.dateOfBirth),
@@ -1649,6 +1650,7 @@ export class MatchService {
       .where(
         and(
           eq(users.status, "active"),
+          isNotNull(users.onboardingCompletedAt),
           isNotNull(profiles.name),
           isNotNull(profiles.gender),
           isNotNull(profiles.dateOfBirth),

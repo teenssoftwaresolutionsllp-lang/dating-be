@@ -223,6 +223,7 @@ class ProfileRepository {
     await db
       .update(users)
       .set({
+        onboardingCompletedAt: new Date(),
         updatedAt: new Date(),
       })
       .where(eq(users.id, userId));
@@ -601,6 +602,7 @@ class ProfileRepository {
     const [user] = await db
       .select({
         updatedAt: users.updatedAt,
+        onboardingCompletedAt: users.onboardingCompletedAt,
       })
       .from(users)
       .where(eq(users.id, userId));
@@ -646,8 +648,7 @@ class ProfileRepository {
 
     return {
       onboardingStep,
-      onboardingCompletedAt:
-        onboardingStep === "completed" ? user.updatedAt : null,
+      onboardingCompletedAt: user.onboardingCompletedAt,
     };
   }
 

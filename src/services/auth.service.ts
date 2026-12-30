@@ -81,7 +81,7 @@ export class AuthService {
       role: user.role,
       isVerified: user.phoneVerified,
       isActive: user.status === "active",
-      profileCompleted: false,
+      profileCompleted: user.onboardingCompletedAt !== null,
       createdAt: user.createdAt,
       updatedAt: user.updatedAt,
     };
@@ -426,12 +426,25 @@ export class AuthService {
       session.id,
     );
 
-    await AuthRepository.updateSession(session.id, {
-      refreshTokenHash: AuthService.hashRefreshToken(tokens.refreshToken),
-      deviceInfo: userAgent,
-      ipAddress,
-      expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
-    });
+    const rotated = await AuthRepository.rotateSessionRefreshToken(
+      session.id,
+      AuthService.hashRefreshToken(refreshToken),
+      {
+        refreshTokenHash: AuthService.hashRefreshToken(tokens.refreshToken),
+        deviceInfo: userAgent,
+        ipAddress,
+        expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+      }
+    );
+
+    if (!rotated) {
+      const error = new Error(
+        "Session expired or revoked. Please login again.",
+      ) as AppError;
+      error.statusCode = 401;
+      error.code = "SESSION_EXPIRED";
+      throw error;
+    }
 
     return tokens;
   }

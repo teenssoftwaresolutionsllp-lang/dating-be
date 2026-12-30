@@ -51,6 +51,9 @@ export const users = pgTable(
     lastLoginAt: timestamp("last_login_at", { withTimezone: true }),
     lastActiveAt: timestamp("last_active_at", { withTimezone: true }),
     passwordChangedAt: timestamp("password_changed_at", { withTimezone: true }),
+    onboardingCompletedAt: timestamp("onboarding_completed_at", {
+      withTimezone: true,
+    }),
     failedLoginAttempts: smallint("failed_login_attempts").default(0).notNull(),
     lockedUntil: timestamp("locked_until", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true })
@@ -125,6 +128,42 @@ export const locations = pgTable(
 
 export type Location = typeof locations.$inferSelect;
 export type NewLocation = typeof locations.$inferInsert;
+
+/**
+ * user_locations
+ * Stores one short-lived, privacy-controlled GPS location per user.
+ * The canonical profile location in `locations` remains separate.
+ */
+export const userLocations = pgTable(
+  "user_locations",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .unique()
+      .references(() => users.id, { onDelete: "cascade" }),
+    latitude: doublePrecision("latitude").notNull(),
+    longitude: doublePrecision("longitude").notNull(),
+    accuracyMeters: doublePrecision("accuracy_meters"),
+    sharingEnabled: boolean("sharing_enabled").default(false).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex("user_locations_user_id_unique_idx").on(table.userId),
+    index("user_locations_sharing_updated_idx").on(
+      table.sharingEnabled,
+      table.updatedAt,
+    ),
+  ],
+);
+
+export type UserLocation = typeof userLocations.$inferSelect;
+export type NewUserLocation = typeof userLocations.$inferInsert;
 
 /**
  * profiles

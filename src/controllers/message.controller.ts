@@ -65,36 +65,43 @@ export class MessageController {
     }
 
     // Push notification to recipient (non-blocking) - ALWAYS use masked message content
+    // Skip push banner if recipient is actively viewing this exact conversation right now (#10)
     const safeContent = result.message.content || "";
-    db.select({ name: profiles.name })
-      .from(profiles)
-      .where(eq(profiles.userId, senderId))
-      .limit(1)
-      .then(([senderProfile]) => {
-        const senderName = senderProfile?.name || "New Message";
-        const bodyPreview =
-          messageType === "image"
-            ? "📷 Sent you a photo"
-            : messageType === "audio"
-              ? "🎤 Sent you a voice message"
-              : safeContent.length > 100
-                ? safeContent.slice(0, 97) + "..."
-                : safeContent;
+    const isRecipientViewingChat = SocketService.isUserViewingConversation(
+      receiverId,
+      result.message.conversationId,
+    );
+    if (!isRecipientViewingChat) {
+      db.select({ name: profiles.name })
+        .from(profiles)
+        .where(eq(profiles.userId, senderId))
+        .limit(1)
+        .then(([senderProfile]) => {
+          const senderName = senderProfile?.name || "New Message";
+          const bodyPreview =
+            messageType === "image"
+              ? "📷 Sent you a photo"
+              : messageType === "audio"
+                ? "🎤 Sent you a voice message"
+                : safeContent.length > 100
+                  ? safeContent.slice(0, 97) + "..."
+                  : safeContent;
 
-        void sendPushNotification({
-          userId: receiverId,
-          title: senderName,
-          body: bodyPreview,
-          data: {
-            type: "NEW_MESSAGE",
-            senderId,
-            conversationId: result.message.conversationId,
-          },
+          void sendPushNotification({
+            userId: receiverId,
+            title: senderName,
+            body: bodyPreview,
+            data: {
+              type: "NEW_MESSAGE",
+              senderId,
+              conversationId: result.message.conversationId,
+            },
+          });
+        })
+        .catch((err) => {
+          console.warn("[MessageController] Push notification dispatch failed:", err);
         });
-      })
-      .catch((err) => {
-        console.warn("[MessageController] Push notification dispatch failed:", err);
-      });
+    }
 
     return ApiResponse.success(res, {
       statusCode: 201,

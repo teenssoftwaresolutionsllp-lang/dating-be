@@ -382,7 +382,9 @@ export const notificationSettings = pgTable(
     newMatches: boolean("new_matches").default(true).notNull(),
     newMessages: boolean("new_messages").default(true).notNull(),
     newLikes: boolean("new_likes").default(true).notNull(),
-    marketing: boolean("marketing").default(false).notNull(),
+    profileViews: boolean("profile_views").default(true).notNull(),
+    reminders: boolean("reminders").default(true).notNull(),
+    marketing: boolean("marketing").default(true).notNull(),
     pushEnabled: boolean("push_enabled").default(true).notNull(),
     emailEnabled: boolean("email_enabled").default(true).notNull(),
     createdAt: timestamp("created_at", { withTimezone: true })

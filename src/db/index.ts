@@ -43,8 +43,31 @@ export async function ensureDatabaseSchema(): Promise<void> {
       END $$;
     `);
     console.log("Database schema: verified users_preferred_language_check allows ('en', 'te', 'hi').");
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS notification_settings (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_id uuid NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+        new_matches boolean NOT NULL DEFAULT true,
+        new_messages boolean NOT NULL DEFAULT true,
+        new_likes boolean NOT NULL DEFAULT true,
+        profile_views boolean NOT NULL DEFAULT true,
+        reminders boolean NOT NULL DEFAULT true,
+        marketing boolean NOT NULL DEFAULT true,
+        push_enabled boolean NOT NULL DEFAULT true,
+        email_enabled boolean NOT NULL DEFAULT true,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+      ALTER TABLE notification_settings
+        ADD COLUMN IF NOT EXISTS profile_views boolean NOT NULL DEFAULT true;
+      ALTER TABLE notification_settings
+        ADD COLUMN IF NOT EXISTS reminders boolean NOT NULL DEFAULT true;
+      CREATE UNIQUE INDEX IF NOT EXISTS notif_settings_user_id_unique_idx
+        ON notification_settings(user_id);
+    `);
   } catch (error) {
-    console.warn("Could not verify users_preferred_language_check constraint:", error);
+    console.warn("Could not verify users_preferred_language_check or notification_settings schema:", error);
   }
 }
 

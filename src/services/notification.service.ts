@@ -3,8 +3,15 @@ import { getMessaging, type SendResponse } from "firebase-admin/messaging";
 import fs from "node:fs";
 import path from "node:path";
 import { db } from "../db/index";
-import { userDevices, users } from "../db/schema";
-import { eq, and, isNull, inArray } from "drizzle-orm";
+import {
+  userDevices,
+  users,
+  conversations,
+  matches,
+  messages,
+  messageReads,
+} from "../db/schema";
+import { eq, and, isNull, inArray, ne, or, sql } from "drizzle-orm";
 
 let isFirebaseInitialized = false;
 
@@ -68,10 +75,46 @@ function isExpoPushToken(token: string): boolean {
   );
 }
 
+/**
+ * Computes the user's real unread incoming message count across active/pending conversations (#8).
+ * Always returns at least 1 when used for an outgoing push notification.
+ */
+async function getUnreadBadgeCount(userId: string): Promise<number> {
+  try {
+    const [row] = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(messages)
+      .innerJoin(conversations, eq(conversations.id, messages.conversationId))
+      .innerJoin(matches, eq(matches.id, conversations.matchId))
+      .leftJoin(
+        messageReads,
+        and(
+          eq(messageReads.messageId, messages.id),
+          eq(messageReads.userId, userId),
+        ),
+      )
+      .where(
+        and(
+          or(eq(matches.user1Id, userId), eq(matches.user2Id, userId)),
+          inArray(matches.status, ["active", "pending"]),
+          isNull(messages.deletedAt),
+          ne(messages.senderId, userId),
+          isNull(messageReads.messageId),
+        ),
+      );
+
+    return Math.max(1, Number(row?.count ?? 0));
+  } catch (err) {
+    console.warn("[NotificationService] Unread badge count lookup failed:", err);
+    return 1;
+  }
+}
+
 interface ExpoPushMessage {
   to: string;
   title: string;
   body: string;
+  badge?: number;
   data?: Record<string, any>;
   sound?: "default" | null;
   priority?: "default" | "normal" | "high";
@@ -165,6 +208,7 @@ export async function sendCallPushNotification({
 
     const expoTokens = tokens.filter(isExpoPushToken);
     const fcmTokens = tokens.filter((t) => !isExpoPushToken(t));
+    const badgeCount = await getUnreadBadgeCount(receiverId);
 
     // 1. Dispatch to Expo devices (always works, even without Firebase on backend)
     if (expoTokens.length > 0) {
@@ -172,6 +216,7 @@ export async function sendCallPushNotification({
         to: token,
         title: "Incoming Call",
         body: `${callerName} wants to connect with you via ${callType} call.`,
+        badge: badgeCount,
         sound: "default",
         priority: "high",
         channelId: "calls",
@@ -218,16 +263,18 @@ export async function sendCallPushNotification({
             channelId: "calls",
             sound: "default",
             priority: "high",
+            tag: `call_${callId}`,
           },
         },
         apns: {
           headers: {
             "apns-priority": "10",
+            "apns-push-type": "alert",
           },
           payload: {
             aps: {
               sound: "default",
-              badge: 1,
+              badge: badgeCount,
               contentAvailable: true,
             },
           },
@@ -310,6 +357,8 @@ export async function sendPushNotification({
 
     const expoTokens = tokens.filter(isExpoPushToken);
     const fcmTokens = tokens.filter((t) => !isExpoPushToken(t));
+    const badgeCount = await getUnreadBadgeCount(userId);
+    const groupKey = data.conversationId ? `chat_${data.conversationId}` : undefined;
 
     // 1. Dispatch to Expo devices
     if (expoTokens.length > 0) {
@@ -317,6 +366,7 @@ export async function sendPushNotification({
         to: token,
         title,
         body,
+        badge: badgeCount,
         sound: "default",
         priority: "high",
         channelId: "default",
@@ -344,6 +394,8 @@ export async function sendPushNotification({
           notification: {
             channelId: "default",
             sound: "default",
+            notificationCount: badgeCount,
+            ...(groupKey ? { tag: groupKey } : {}),
           },
         },
         apns: {
@@ -354,7 +406,8 @@ export async function sendPushNotification({
           payload: {
             aps: {
               sound: "default",
-              badge: 1,
+              badge: badgeCount,
+              ...(groupKey ? { threadId: groupKey } : {}),
             },
           },
         },

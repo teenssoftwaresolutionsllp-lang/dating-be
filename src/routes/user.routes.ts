@@ -59,6 +59,41 @@ async function ensureSupportReportsTable(): Promise<void> {
   return supportTableReadyPromise;
 }
 
+let notificationSettingsTableReadyPromise: Promise<void> | null = null;
+async function ensureNotificationSettingsTable(): Promise<void> {
+  if (!notificationSettingsTableReadyPromise) {
+    notificationSettingsTableReadyPromise = pool
+      .query(`
+        CREATE TABLE IF NOT EXISTS notification_settings (
+          id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+          user_id uuid NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+          new_matches boolean NOT NULL DEFAULT true,
+          new_messages boolean NOT NULL DEFAULT true,
+          new_likes boolean NOT NULL DEFAULT true,
+          profile_views boolean NOT NULL DEFAULT true,
+          reminders boolean NOT NULL DEFAULT true,
+          marketing boolean NOT NULL DEFAULT true,
+          push_enabled boolean NOT NULL DEFAULT true,
+          email_enabled boolean NOT NULL DEFAULT true,
+          created_at timestamptz NOT NULL DEFAULT now(),
+          updated_at timestamptz NOT NULL DEFAULT now()
+        );
+        ALTER TABLE notification_settings
+          ADD COLUMN IF NOT EXISTS profile_views boolean NOT NULL DEFAULT true;
+        ALTER TABLE notification_settings
+          ADD COLUMN IF NOT EXISTS reminders boolean NOT NULL DEFAULT true;
+        CREATE UNIQUE INDEX IF NOT EXISTS notif_settings_user_id_unique_idx
+          ON notification_settings(user_id);
+      `)
+      .then(() => undefined)
+      .catch((error) => {
+        notificationSettingsTableReadyPromise = null;
+        throw error;
+      });
+  }
+  return notificationSettingsTableReadyPromise;
+}
+
 const router = Router();
 
 // Protect all user device routes with JWT authentication
@@ -184,6 +219,8 @@ router.get(
       });
     }
 
+    await ensureNotificationSettingsTable();
+
     const [settings] = await db
       .select()
       .from(notificationSettings)
@@ -197,7 +234,10 @@ router.get(
         newMatches: settings?.newMatches ?? true,
         newMessages: settings?.newMessages ?? true,
         newLikes: settings?.newLikes ?? true,
-        marketing: settings?.marketing ?? false,
+        profileViews: settings?.profileViews ?? true,
+        reminders: settings?.reminders ?? true,
+        marketing: settings?.marketing ?? true,
+        hasSavedSettings: Boolean(settings),
       },
     });
   })
@@ -219,11 +259,15 @@ router.patch(
       });
     }
 
+    await ensureNotificationSettingsTable();
+
     const body = req.body as Partial<{
       pushEnabled: boolean;
       newMatches: boolean;
       newMessages: boolean;
       newLikes: boolean;
+      profileViews: boolean;
+      reminders: boolean;
       marketing: boolean;
     }>;
 
@@ -233,6 +277,8 @@ router.patch(
       ...(typeof body.newMatches === "boolean" ? { newMatches: body.newMatches } : {}),
       ...(typeof body.newMessages === "boolean" ? { newMessages: body.newMessages } : {}),
       ...(typeof body.newLikes === "boolean" ? { newLikes: body.newLikes } : {}),
+      ...(typeof body.profileViews === "boolean" ? { profileViews: body.profileViews } : {}),
+      ...(typeof body.reminders === "boolean" ? { reminders: body.reminders } : {}),
       ...(typeof body.marketing === "boolean" ? { marketing: body.marketing } : {}),
       updatedAt: now,
     };
@@ -241,11 +287,13 @@ router.patch(
       .insert(notificationSettings)
       .values({
         userId,
-        pushEnabled: body.pushEnabled ?? true,
-        newMatches: body.newMatches ?? true,
-        newMessages: body.newMessages ?? true,
-        newLikes: body.newLikes ?? true,
-        marketing: body.marketing ?? false,
+        pushEnabled: typeof body.pushEnabled === "boolean" ? body.pushEnabled : true,
+        newMatches: typeof body.newMatches === "boolean" ? body.newMatches : true,
+        newMessages: typeof body.newMessages === "boolean" ? body.newMessages : true,
+        newLikes: typeof body.newLikes === "boolean" ? body.newLikes : true,
+        profileViews: typeof body.profileViews === "boolean" ? body.profileViews : true,
+        reminders: typeof body.reminders === "boolean" ? body.reminders : true,
+        marketing: typeof body.marketing === "boolean" ? body.marketing : true,
         updatedAt: now,
       })
       .onConflictDoUpdate({
@@ -261,7 +309,10 @@ router.patch(
         newMatches: saved.newMatches,
         newMessages: saved.newMessages,
         newLikes: saved.newLikes,
+        profileViews: saved.profileViews,
+        reminders: saved.reminders,
         marketing: saved.marketing,
+        hasSavedSettings: true,
       },
     });
   })

@@ -3,7 +3,7 @@ import { getMessaging, type SendResponse } from "firebase-admin/messaging";
 import fs from "node:fs";
 import path from "node:path";
 import { db } from "../db/index";
-import { userDevices, users } from "../db/schema";
+import { notificationSettings, userDevices, users } from "../db/schema";
 import { eq, and, isNull, inArray } from "drizzle-orm";
 
 let isFirebaseInitialized = false;
@@ -56,6 +56,78 @@ export interface SendCallPushNotificationParams {
   channelName: string;
   callId: string;
   callerAvatar?: string | null;
+}
+
+const NOTIFICATION_CATEGORY_FIELD_MAP: Record<
+  string,
+  keyof Pick<
+    typeof notificationSettings.$inferSelect,
+    "newMessages" | "newLikes" | "newMatches" | "profileViews" | "reminders" | "marketing"
+  >
+> = {
+  new_message: "newMessages",
+  message: "newMessages",
+  messages: "newMessages",
+  new_like: "newLikes",
+  like: "newLikes",
+  likes: "newLikes",
+  new_match: "newMatches",
+  match: "newMatches",
+  matches: "newMatches",
+  new_matches: "newMatches",
+  profile_view: "profileViews",
+  profile_views: "profileViews",
+  profile_viewed: "profileViews",
+  new_profile_view: "profileViews",
+  reminder: "reminders",
+  reminders: "reminders",
+  promotion: "marketing",
+  promotions: "marketing",
+  marketing: "marketing",
+};
+
+/**
+ * Checks whether the recipient's saved Notification Settings permit sending a push notification.
+ * Respects the master `pushEnabled` toggle as well as category-specific ON/OFF settings.
+ */
+async function isPushNotificationAllowed(
+  userId: string,
+  notificationType?: string
+): Promise<boolean> {
+  try {
+    const [settings] = await db
+      .select({
+        pushEnabled: notificationSettings.pushEnabled,
+        newMatches: notificationSettings.newMatches,
+        newMessages: notificationSettings.newMessages,
+        newLikes: notificationSettings.newLikes,
+        profileViews: notificationSettings.profileViews,
+        reminders: notificationSettings.reminders,
+        marketing: notificationSettings.marketing,
+      })
+      .from(notificationSettings)
+      .where(eq(notificationSettings.userId, userId))
+      .limit(1);
+
+    if (!settings) {
+      return true;
+    }
+
+    if (!settings.pushEnabled) {
+      return false;
+    }
+
+    const normalizedType = (notificationType || "").trim().toLowerCase();
+    const settingField = NOTIFICATION_CATEGORY_FIELD_MAP[normalizedType];
+    if (settingField) {
+      return Boolean(settings[settingField]);
+    }
+
+    return true;
+  } catch (err) {
+    console.warn("[NotificationService] Failed to check notification settings:", err);
+    return true;
+  }
 }
 
 /**
@@ -143,6 +215,14 @@ export async function sendCallPushNotification({
   callerAvatar,
 }: SendCallPushNotificationParams): Promise<void> {
   try {
+    const allowed = await isPushNotificationAllowed(receiverId, "INCOMING_CALL");
+    if (!allowed) {
+      console.log(
+        `[NotificationService] Skipped call push for receiver ${receiverId} (disabled in notification settings)`
+      );
+      return;
+    }
+
     const devices = await db
       .select({ pushToken: userDevices.deviceToken })
       .from(userDevices)
@@ -283,6 +363,14 @@ export async function sendPushNotification({
   data?: Record<string, string>;
 }): Promise<void> {
   try {
+    const allowed = await isPushNotificationAllowed(userId, data?.type);
+    if (!allowed) {
+      console.log(
+        `[NotificationService] Skipped push notification (${data?.type || "generic"}) for user ${userId} (disabled in notification settings)`
+      );
+      return;
+    }
+
     const devices = await db
       .select({ pushToken: userDevices.deviceToken })
       .from(userDevices)

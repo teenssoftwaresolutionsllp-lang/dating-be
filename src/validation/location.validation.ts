@@ -42,6 +42,20 @@ export const nearbyUsersQuerySchema = z.object({
       message: "radiusKm must be one of 1, 5, 10, 25, or 50",
     })
     .optional(),
+  minDistanceKm: z.coerce.number().int().min(1).max(50).optional(),
+  maxDistanceKm: z.coerce.number().int().min(1).max(50).optional(),
   page: z.coerce.number().int().min(1).max(1000).default(1),
   limit: z.coerce.number().int().min(1).max(50).default(20),
+}).superRefine((value, ctx) => {
+  if (
+    value.minDistanceKm !== undefined &&
+    value.maxDistanceKm !== undefined &&
+    value.minDistanceKm > value.maxDistanceKm
+  ) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["minDistanceKm"],
+      message: "minDistanceKm cannot exceed maxDistanceKm",
+    });
+  }
 });

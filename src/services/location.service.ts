@@ -7,6 +7,7 @@ import {
   userLocations,
 } from "../db/schema";
 import type { AppError } from "../types/index";
+import { getOppositeGender, normalizePreferredGenders } from "./match-preferences.rules";
 
 export type PopularLocationRecord = {
   locationId: string;
@@ -854,6 +855,8 @@ class LocationService {
   static async getNearbyUsers(
     userId: string,
     radiusKm?: number,
+    minDistanceKm?: number,
+    maxDistanceKm?: number,
     page = 1,
     limit = 20,
   ): Promise<{ items: NearbyUser[]; total: number; page: number; limit: number }> {
@@ -882,7 +885,11 @@ class LocationService {
       .limit(1);
 
     const selectedRadius = radiusKm ?? preferences?.maxDistanceKm ?? 50;
-    const effectiveRadius = Math.min(selectedRadius, 50);
+    const effectiveMin = Math.max(0, Math.min(minDistanceKm ?? 0, 50));
+    const effectiveMax = Math.max(
+      effectiveMin,
+      Math.min(maxDistanceKm ?? selectedRadius, 50),
+    );
     const offset = (page - 1) * limit;
     const now = new Date();
     const minDob = new Date(
@@ -895,10 +902,24 @@ class LocationService {
       now.getMonth(),
       now.getDate(),
     );
-    const preferredGenders =
-      preferences?.preferredGenders && preferences.preferredGenders.length > 0
-        ? preferences.preferredGenders
+    const [viewerProfile] = await db
+      .select({ gender: profiles.gender })
+      .from(profiles)
+      .where(eq(profiles.userId, userId))
+      .limit(1);
+    const preferredGenderSet = normalizePreferredGenders(
+      preferences?.preferredGenders,
+    );
+    const oppositeGender =
+      preferredGenderSet.size === 0
+        ? getOppositeGender(viewerProfile?.gender)
         : null;
+    const candidatePreferredGenders =
+      preferredGenderSet.size > 0
+        ? Array.from(preferredGenderSet)
+        : oppositeGender
+          ? [oppositeGender]
+          : null;
 
     const result = await pool.query(
       `WITH viewer AS (
@@ -949,9 +970,12 @@ class LocationService {
            AND p.date_of_birth IS NOT NULL
            AND p.date_of_birth >= $4::date
            AND p.date_of_birth <= $5::date
-           AND ($6::text[] IS NULL OR lower(p.gender) = ANY(
-             SELECT lower(gender) FROM unnest($6::text[]) AS gender
-           ))
+           AND (
+             $6::text[] IS NULL
+             OR lower(p.gender) = ANY(
+               SELECT lower(gender) FROM unnest($6::text[]) AS gender
+             )
+           )
            AND NOT EXISTS (
              SELECT 1 FROM blocks b
              WHERE (b.user_id = $3 AND b.blocked_user_id = u.id)
@@ -961,7 +985,10 @@ class LocationService {
              ul.sharing_enabled = false
              OR ul.location IS NULL
              OR ul.updated_at < now() - interval '30 minutes'
-             OR ST_DWithin(ul.location, viewer.location, $7 * 1000.0)
+             OR (
+               ST_Distance(ul.location, viewer.location) >= $7 * 1000.0
+               AND ST_DWithin(ul.location, viewer.location, $8 * 1000.0)
+             )
            )
        )
        SELECT *,
@@ -970,15 +997,16 @@ class LocationService {
        ORDER BY
          CASE WHEN distance_km IS NULL THEN 1 ELSE 0 END ASC,
          distance_km ASC
-       LIMIT $8 OFFSET $9`,
+       LIMIT $9 OFFSET $10`,
       [
         viewerLocation.longitude,
         viewerLocation.latitude,
         userId,
         minDob.toISOString().slice(0, 10),
         maxDob.toISOString().slice(0, 10),
-        preferredGenders,
-        effectiveRadius,
+        candidatePreferredGenders,
+        effectiveMin,
+        effectiveMax,
         limit,
         offset,
       ],

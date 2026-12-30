@@ -109,6 +109,8 @@ export class LocationController {
     const result = await LocationService.getNearbyUsers(
       userId,
       req.query.radiusKm ? Number(req.query.radiusKm) : undefined,
+      req.query.minDistanceKm ? Number(req.query.minDistanceKm) : undefined,
+      req.query.maxDistanceKm ? Number(req.query.maxDistanceKm) : undefined,
       Number(req.query.page ?? 1),
       Number(req.query.limit ?? 20),
     );
